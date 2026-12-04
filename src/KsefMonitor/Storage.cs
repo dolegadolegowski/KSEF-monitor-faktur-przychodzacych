@@ -134,7 +134,10 @@ internal sealed class AppStore
             try
             {
                 if (!FileOrBackupExists(AppPaths.SettingsFile)) return new AppSettings();
-                return ReadTextWithBackup(AppPaths.SettingsFile, "ustawień", DeserializeSettings);
+                // Przy chwilowej blokadzie nie sięgamy po .bak: po zmianie NIP-u
+                // zawiera poprzedni NIP. Wywołujący zachowa ostatnią dobrą wartość.
+                return ReadTextWithBackup(AppPaths.SettingsFile, "ustawień", DeserializeSettings,
+                    allowBackupWhenPrimaryLocked: false);
             }
             catch (Exception exception)
             {
@@ -258,10 +261,13 @@ internal sealed class AppStore
             try
             {
                 if (!FileOrBackupExists(AppPaths.TokenFile)) return null;
+                // Przy chwilowej blokadzie nie sięgamy po .bak: po zmianie tokena
+                // zawiera poprzedni (być może unieważniony) token KSeF.
                 return ReadProtectedWithBackup(
                     AppPaths.TokenFile,
                     "tokena KSeF",
-                    clear => Encoding.UTF8.GetString(clear));
+                    clear => Encoding.UTF8.GetString(clear),
+                    allowBackupWhenPrimaryLocked: false);
             }
             catch (Exception exception)
             {
@@ -430,16 +436,44 @@ internal sealed class AppStore
         ArgumentNullException.ThrowIfNull(credentials);
         lock (_gate)
         {
-            var current = LoadMyDrCredentials(out var unreadable);
-            // Nieczytelny plik to nie zmiana ustawień. Wyjątek IO pozwala
-            // wywołującemu zachować odnowiony token w pamięci i ponowić zapis.
-            if (unreadable)
-                throw new IOException("Nie udało się odczytać danych dostępowych MyDR przed zapisem odnowionego tokena.");
+            var current = LoadMyDrCredentialsForReplace();
             if (current is null || current.ConnectionId != expectedConnectionId) return false;
             SaveMyDrCredentials(credentials);
             return true;
         }
     }
+
+    // Zapis porównujący całą zawartość pliku: odłożony odnowiony token nie
+    // może nadpisać danych, które użytkownik zapisał w międzyczasie.
+    public bool TryReplaceMyDrCredentials(MyDrCredentials expectedCurrent, MyDrCredentials credentials)
+    {
+        ArgumentNullException.ThrowIfNull(expectedCurrent);
+        ArgumentNullException.ThrowIfNull(credentials);
+        lock (_gate)
+        {
+            var current = LoadMyDrCredentialsForReplace();
+            if (!MyDrCredentialsMatch(current, expectedCurrent)) return false;
+            SaveMyDrCredentials(credentials);
+            return true;
+        }
+    }
+
+    private MyDrCredentials? LoadMyDrCredentialsForReplace()
+    {
+        var current = LoadMyDrCredentials(out var unreadable);
+        // Nieczytelny plik to nie zmiana ustawień. Wyjątek IO pozwala
+        // wywołującemu zachować odnowiony token w pamięci i ponowić zapis.
+        if (unreadable)
+            throw new IOException("Nie udało się odczytać danych dostępowych MyDR przed zapisem odnowionego tokena.");
+        return current;
+    }
+
+    internal static bool MyDrCredentialsMatch(MyDrCredentials? left, MyDrCredentials? right) =>
+        left is not null && right is not null &&
+        left.ConnectionId == right.ConnectionId &&
+        string.Equals(left.ClientId, right.ClientId, StringComparison.Ordinal) &&
+        string.Equals(left.ClientSecret, right.ClientSecret, StringComparison.Ordinal) &&
+        string.Equals(left.RefreshToken, right.RefreshToken, StringComparison.Ordinal);
 
     public void DeleteMyDrCredentials()
     {
@@ -451,8 +485,10 @@ internal sealed class AppStore
 
     public MyDrState LoadMyDrState() => LoadMyDrState(out _);
 
-    // unreadable = plik historii istnieje, ale nie dał się odczytać. Wywołujący
-    // nie może wtedy zapisywać ani podmieniać stanu, bo skasowałby historię.
+    // unreadable = plik historii istnieje, ale chwilowo nie dał się odczytać.
+    // Wywołujący nie może wtedy zapisywać ani podmieniać stanu, bo skasowałby
+    // historię. Trwale uszkodzony plik (i jego .bak) odkładamy jak invoices.dat,
+    // inaczej synchronizacja MyDR byłaby zablokowana na zawsze.
     public MyDrState LoadMyDrState(out bool unreadable)
     {
         unreadable = false;
@@ -468,6 +504,11 @@ internal sealed class AppStore
                            MyDrStateProtectionPurpose)
                        ?? new MyDrState();
             }
+            catch (Exception exception) when (IsPermanentReadFailure(exception) &&
+                                              TryQuarantineUnreadableMyDrStateLocked(exception))
+            {
+                return new MyDrState();
+            }
             catch (Exception exception)
             {
                 unreadable = true;
@@ -476,6 +517,48 @@ internal sealed class AppStore
             }
         }
     }
+
+    private bool TryQuarantineUnreadableMyDrStateLocked(Exception exception)
+    {
+        var suffix = ".corrupt-" + DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+        try
+        {
+            if (File.Exists(AppPaths.MyDrStateFile)) File.Move(AppPaths.MyDrStateFile, AppPaths.MyDrStateFile + suffix);
+            if (File.Exists(AppPaths.MyDrStateFile + ".bak"))
+                File.Move(AppPaths.MyDrStateFile + ".bak", AppPaths.MyDrStateFile + ".bak" + suffix);
+        }
+        catch (Exception moveException)
+        {
+            // Bez odłożenia pliku pusty stan nie może go nadpisać. Odczyt
+            // zostanie ponowiony przy kolejnej synchronizacji.
+            Log.Warning("Pamięć lokalna", "Nie udało się odłożyć nieczytelnej historii MyDR.", moveException);
+            return false;
+        }
+
+        RecordLoadWarning(
+            "Nie udało się odczytać historii MyDR. Plik zachowano jako kopię. Obrót z ostatnich miesięcy zostanie " +
+            "pobrany ponownie z MyDR; starsze miesiące można uzupełnić przyciskiem „Uzupełnij historię MyDR”.",
+            exception);
+        return true;
+    }
+
+    // Trwały błąd odczytu: uszkodzona zawartość lub odrzucenie danych/klucza
+    // przez DPAPI (np. po resecie hasła Windows). Blokada pliku przez antywirusa
+    // lub kopię zapasową (także samej kopii .bak), inne błędy DPAPI (np. usługa
+    // LSA lub profil jeszcze niegotowe tuż po zalogowaniu) oraz brak DPAPI poza
+    // Windows nie mogą odłożyć historii.
+    internal static bool IsPermanentReadFailure(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (IsTransientIoFailure(current) || IsTransientDataProtectionFailure(current) ||
+                current is PlatformNotSupportedException)
+                return false;
+        return true;
+    }
+
+    private static bool IsTransientDataProtectionFailure(Exception exception) =>
+        exception is DataProtectionException { IsDataOrKeyError: false };
 
     public void SaveMyDrState(MyDrState state)
     {
@@ -657,7 +740,11 @@ internal sealed class AppStore
         return settings;
     }
 
-    private T ReadTextWithBackup<T>(string path, string description, Func<string, T> deserialize)
+    private T ReadTextWithBackup<T>(
+        string path,
+        string description,
+        Func<string, T> deserialize,
+        bool allowBackupWhenPrimaryLocked = true)
     {
         try
         {
@@ -667,10 +754,15 @@ internal sealed class AppStore
         {
             var backup = path + ".bak";
             if (!File.Exists(backup)) throw;
+            if (!allowBackupWhenPrimaryLocked && IsTransientIoFailure(primaryException)) throw;
             T value;
             try
             {
                 value = deserialize(WithTransientIoRetry(() => File.ReadAllText(backup)));
+            }
+            catch (Exception backupException) when (IsTransientIoFailure(backupException))
+            {
+                throw new IOException($"Kopia zapasowa pliku {description} jest chwilowo niedostępna.", primaryException);
             }
             catch
             {
@@ -701,6 +793,14 @@ internal sealed class AppStore
             try
             {
                 value = ReadProtected(backup, deserialize, protectionPurpose);
+            }
+            catch (Exception backupException) when (IsTransientIoFailure(backupException) ||
+                                                     IsTransientDataProtectionFailure(backupException))
+            {
+                // Zablokowana (a nie uszkodzona) kopia lub chwilowy błąd DPAPI:
+                // błąd pozostaje chwilowy, aby nie odłożyć plików, które za chwilę
+                // dadzą się odczytać.
+                throw new IOException($"Kopia zapasowa pliku {description} jest chwilowo niedostępna.", primaryException);
             }
             catch
             {
@@ -800,6 +900,28 @@ internal sealed class AppStore
 
 internal sealed record KsefHistoryCoverage(DateOnly FromMonth, DateTimeOffset LastSuccessfulSyncUtc);
 
+// Kod błędu DPAPI odróżnia uszkodzone dane lub utracony klucz od chwilowej
+// niedostępności DPAPI. Bazowy typ zostaje, bo wywołujący łapią
+// InvalidOperationException, a komunikaty rozpoznają po słowie „DPAPI”.
+internal sealed class DataProtectionException : InvalidOperationException
+{
+    private const int ErrorInvalidData = 13;
+    private const int NteBadData = unchecked((int)0x80090005);
+    private const int NteBadKeyState = unchecked((int)0x8009000B);
+
+    public DataProtectionException(int nativeErrorCode)
+        : base($"DPAPI zwróciło błąd {nativeErrorCode}.", new System.ComponentModel.Win32Exception(nativeErrorCode))
+    {
+        NativeErrorCode = nativeErrorCode;
+    }
+
+    public int NativeErrorCode { get; }
+
+    // Tylko te kody oznaczają, że ten plik nigdy nie da się odszyfrować
+    // (uszkodzony blob, inna entropia, klucz unieważniony resetem hasła).
+    public bool IsDataOrKeyError => NativeErrorCode is ErrorInvalidData or NteBadData or NteBadKeyState;
+}
+
 internal static class WindowsDataProtection
 {
     private const int CryptProtectUiForbidden = 0x1;
@@ -829,7 +951,7 @@ internal static class WindowsDataProtection
             : CryptUnprotectData(ref inputBlob.Value, IntPtr.Zero, ref entropyBlob.Value, IntPtr.Zero, IntPtr.Zero,
                 CryptProtectUiForbidden, ref outputBlob);
 
-        if (!success) throw new InvalidOperationException($"DPAPI zwróciło błąd {Marshal.GetLastWin32Error()}.");
+        if (!success) throw new DataProtectionException(Marshal.GetLastWin32Error());
 
         try
         {

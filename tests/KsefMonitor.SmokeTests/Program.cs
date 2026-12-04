@@ -93,6 +93,7 @@ TestMyDrStateAndSchedule();
 TestMyDrDoctorTurnovers();
 TestApiTrafficPolicies();
 TestAtomicMyDrStateReplacement();
+TestStorageReadFailureClassification();
 Require(NipValidator.IsValid("526-587-76-35"), "Walidacja poprawnego NIP-u nie działa.");
 Require(!NipValidator.IsValid("5265877634"), "Walidacja błędnego NIP-u nie działa.");
 Require(!NipValidator.IsValid("0000000000"), "Walidacja zaakceptowała techniczny, niepoprawny NIP.");
@@ -1208,6 +1209,72 @@ static void TestAtomicMyDrStateReplacement()
     {
         if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
     }
+}
+
+static void TestStorageReadFailureClassification()
+{
+    // Trwale uszkodzona historia MyDR jest odkładana; chwilowa blokada (także
+    // samej kopii .bak, zgłaszana jako IOException z błędem pliku głównego
+    // w środku) oraz brak DPAPI poza Windows nie mogą jej odłożyć.
+    Require(AppStore.IsPermanentReadFailure(new InvalidDataException("uszkodzony")),
+        "Uszkodzona zawartość pliku nie została uznana za trwały błąd odczytu.");
+    // DPAPI: tylko odrzucenie danych lub klucza jest trwałe. Inne kody (np.
+    // usługa LSA niegotowa tuż po zalogowaniu) nie mogą odłożyć historii.
+    foreach (var code in new[] { 13, unchecked((int)0x80090005), unchecked((int)0x8009000B) })
+        Require(AppStore.IsPermanentReadFailure(new DataProtectionException(code)) &&
+                AppStore.IsPermanentReadFailure(
+                    new InvalidDataException("plik i kopia", new DataProtectionException(code))),
+            $"Odrzucenie danych przez DPAPI (kod {code}) nie zostało uznane za trwały błąd odczytu.");
+    foreach (var code in new[] { 1722, 5, 2, unchecked((int)0x8009000D) })
+        Require(!AppStore.IsPermanentReadFailure(new DataProtectionException(code)) &&
+                !AppStore.IsPermanentReadFailure(
+                    new InvalidDataException("plik i kopia", new DataProtectionException(code))),
+            $"Chwilowy błąd DPAPI (kod {code}) pozwolił odłożyć historię MyDR.");
+    Require(new DataProtectionException(13) is InvalidOperationException &&
+            new DataProtectionException(13).Message.Contains("DPAPI", StringComparison.Ordinal),
+        "Błąd DPAPI zmienił typ bazowy lub treść rozpoznawaną przez komunikaty.");
+    Require(AppStore.IsPermanentReadFailure(new InvalidOperationException("niespójny cache")),
+        "Niespójna zawartość pliku nie została uznana za trwały błąd odczytu.");
+    Require(AppStore.IsPermanentReadFailure(new JsonException("niepoprawny JSON")),
+        "Niepoprawny JSON nie został uznany za trwały błąd odczytu.");
+    Require(AppStore.IsPermanentReadFailure(
+            new InvalidDataException("plik i kopia", new FileNotFoundException("brak pliku głównego"))),
+        "Brak pliku głównego i uszkodzona kopia nie zostały uznane za trwały błąd odczytu.");
+    Require(!AppStore.IsPermanentReadFailure(new IOException("plik zablokowany")),
+        "Zablokowany plik został uznany za trwale uszkodzony.");
+    Require(!AppStore.IsPermanentReadFailure(new UnauthorizedAccessException("brak dostępu")),
+        "Chwilowy brak dostępu został uznany za trwały błąd odczytu.");
+    Require(!AppStore.IsPermanentReadFailure(
+            new IOException("kopia zablokowana", new InvalidDataException("uszkodzony plik główny"))),
+        "Zablokowana kopia .bak pozwoliła odłożyć historię MyDR.");
+    Require(!AppStore.IsPermanentReadFailure(
+            new InvalidDataException("plik i kopia", new IOException("plik główny zablokowany"))),
+        "Zablokowany plik główny z uszkodzoną kopią został uznany za trwale uszkodzony.");
+    Require(!AppStore.IsPermanentReadFailure(new PlatformNotSupportedException("brak DPAPI")),
+        "Brak DPAPI poza Windows pozwolił odłożyć historię MyDR.");
+
+    // Odłożony odnowiony token zapisujemy tylko na niezmieniony plik.
+    var connectionId = Guid.NewGuid();
+    MyDrCredentials Credentials(string secret, string token) => new()
+    {
+        ConnectionId = connectionId,
+        ClientId = "TEST_ONLY_CLIENT",
+        ClientSecret = secret,
+        RefreshToken = token
+    };
+    var rotationBase = Credentials("TEST_ONLY_SECRET", "TEST_ONLY_REFRESH_OLD");
+    Require(AppStore.MyDrCredentialsMatch(rotationBase, Credentials("TEST_ONLY_SECRET", "TEST_ONLY_REFRESH_OLD")),
+        "Identyczne dane MyDR nie zostały uznane za niezmienione.");
+    Require(!AppStore.MyDrCredentialsMatch(rotationBase, Credentials("TEST_ONLY_SECRET_NEW", "TEST_ONLY_REFRESH_OLD")),
+        "Nowy Client secret zapisany przez użytkownika mógłby zostać nadpisany odłożonym tokenem.");
+    Require(!AppStore.MyDrCredentialsMatch(rotationBase, Credentials("TEST_ONLY_SECRET", "TEST_ONLY_REFRESH_NEW")),
+        "Nowy Refresh Token zapisany przez użytkownika mógłby zostać nadpisany odłożonym tokenem.");
+    var otherConnection = Credentials("TEST_ONLY_SECRET", "TEST_ONLY_REFRESH_OLD");
+    otherConnection.ConnectionId = Guid.NewGuid();
+    Require(!AppStore.MyDrCredentialsMatch(rotationBase, otherConnection),
+        "Dane innego połączenia MyDR zostały uznane za niezmienione.");
+    Require(!AppStore.MyDrCredentialsMatch(null, rotationBase) && !AppStore.MyDrCredentialsMatch(rotationBase, null),
+        "Brak zapisanych danych MyDR został uznany za niezmieniony plik.");
 }
 
 static async Task TestMyDrProtocolAsync()

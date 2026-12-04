@@ -16,7 +16,7 @@ internal sealed class MyDrApiClient : IDisposable
     private const int PageSize = 100;
     private const int MaximumPages = 400;
     private static readonly TimeSpan DefaultMinimumRequestInterval = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan OAuthExchangeTimeout = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan OAuthExchangeTimeout = TimeSpan.FromSeconds(30);
     private static readonly Uri ProductionBaseUri = new("https://edm.mydr.pl/secure/ext_api/");
     private static readonly HashSet<string> SafeOAuthErrorCodes = new(StringComparer.Ordinal)
     {
@@ -49,6 +49,7 @@ internal sealed class MyDrApiClient : IDisposable
     private string? _accessToken;
     private DateTimeOffset _accessTokenValidUntilUtc;
     private string? _pendingRotatedRefreshToken;
+    private int _oauthExchangeInFlight;
     private bool _disposed;
 
     public MyDrApiClient(
@@ -261,7 +262,27 @@ internal sealed class MyDrApiClient : IDisposable
         }
     }
 
+    // Trwająca wymiana Refresh Tokena (od wysłania do zapisu nowego tokena).
+    // Zamykanie aplikacji czeka wyłącznie na nią, a nie na całą synchronizację.
+    public bool IsOAuthExchangeInFlight => Volatile.Read(ref _oauthExchangeInFlight) != 0;
+
     private async Task<MyDrTokenResult> AuthenticateCoreAsync(CancellationToken cancellationToken)
+    {
+        // Pełna bariera przed sprawdzeniem anulowania w ExchangeRefreshTokenAsync:
+        // zamykanie najpierw anuluje, potem czyta flagę, więc żadna wymiana
+        // nie może się rozpocząć niezauważona.
+        Interlocked.Exchange(ref _oauthExchangeInFlight, 1);
+        try
+        {
+            return await ExchangeRefreshTokenAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _oauthExchangeInFlight, 0);
+        }
+    }
+
+    private async Task<MyDrTokenResult> ExchangeRefreshTokenAsync(CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(_clientId) ||
             string.IsNullOrWhiteSpace(_clientSecret) ||

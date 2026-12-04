@@ -34,6 +34,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
     private CancellationTokenSource? _activeSyncCancellation;
     private MyDrCredentials? _credentials;
     private MyDrCredentials? _unsavedRotatedCredentials;
+    // Zawartość pliku poświadczeń w chwili nieudanego zapisu odnowionego
+    // tokena. Odłożony token zapisujemy tylko wtedy, gdy plik nadal ją zawiera.
+    private MyDrCredentials? _unsavedRotationBase;
+    private MyDrApiClient? _activeApiClient;
     // Ponowienia automatycznej próby w tym samym dniu po chwilowym błędzie
     // (brak sieci po wybudzeniu, 5xx, przekroczony czas). Bez nich nieudana
     // próba o 00:05 zostawiała brak danych aż do następnego dnia.
@@ -46,7 +50,11 @@ internal sealed class MyDrSynchronizationService : IDisposable
     // historii uda się odczytać przy kolejnej próbie synchronizacji.
     private MyDrState _state;
     private int _stateUnreadable;
-    private static readonly TimeSpan ShutdownAuthenticationWait = TimeSpan.FromSeconds(15);
+    // Wymianę tokena ogranicza tylko jej własny limit czasu, więc przy zamykaniu
+    // czekamy na nią dłużej niż ten limit. Razem z krótkim oczekiwaniem na
+    // zakończenie synchronizacji to wciąż mniej niż 60 s pomocnika aktualizacji.
+    private static readonly TimeSpan ShutdownOAuthExchangeWait = MyDrApiClient.OAuthExchangeTimeout + TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ShutdownSynchronizationWait = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan UnreadableStateRetryInterval = TimeSpan.FromMinutes(30);
     private Timer? _timer;
     private DateTimeOffset? _nextScheduledSyncUtc;
@@ -155,6 +163,32 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 _state.LastError);
     }
 
+    // Identyfikator połączenia, do którego należy bieżąca historia MyDR
+    // (Guid.Empty, gdy historii nie ma). Okno ustawień używa go, gdy plik
+    // poświadczeń nie daje się odczytać: nowy identyfikator skasowałby historię.
+    // knownClientId = Client ID wczytany wcześniej w tej sesji (null, gdy
+    // nieznany). false = nie da się tego ustalić, bo historia jest nieczytelna.
+    public bool TryGetHistoryConnectionId(out Guid connectionId, out string? knownClientId)
+    {
+        lock (_configurationGate)
+        {
+            if (_credentials is { IsConfigured: true } current)
+            {
+                connectionId = current.ConnectionId;
+                knownClientId = current.ClientId;
+                return true;
+            }
+
+            knownClientId = null;
+            lock (_stateGate)
+            {
+                var stateReadable = Volatile.Read(ref _stateUnreadable) == 0;
+                connectionId = stateReadable ? _state.ConnectionId : Guid.Empty;
+                return stateReadable;
+            }
+        }
+    }
+
     public bool TryApplyConfigurationChange(
         Func<bool> persistChange,
         bool restartScheduler,
@@ -202,6 +236,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
         CancellationTokenSource? obsoleteConfiguration = null;
         lock (_configurationGate)
         {
+            loaded = ReconcileUnsavedRotatedCredentials(loaded);
             if (!CredentialsEqual(_credentials, loaded))
             {
                 _credentials = loaded;
@@ -223,6 +258,52 @@ internal sealed class MyDrSynchronizationService : IDisposable
 
         obsoleteConfiguration?.Cancel();
         obsoleteConfiguration?.Dispose();
+    }
+
+    // Wywoływane pod _configurationGate, gdy odnowiony token mógł jeszcze
+    // czekać na zapis, a plik poświadczeń został zmieniony w ustawieniach.
+    // Jeśli użytkownik nie wpisał nowego Refresh Tokena dla tego samego konta,
+    // przenosimy do nowych danych ważny token z pamięci (token z pliku MyDR już
+    // unieważnił). W każdym innym przypadku wygrywają dane zapisane przez użytkownika.
+    private MyDrCredentials? ReconcileUnsavedRotatedCredentials(MyDrCredentials? loaded)
+    {
+        if (_unsavedRotatedCredentials is not { } pending || _unsavedRotationBase is not { } rotationBase)
+            return loaded;
+        if (loaded is not null && AppStore.MyDrCredentialsMatch(loaded, rotationBase))
+            return pending.Snapshot();
+
+        _unsavedRotatedCredentials = null;
+        _unsavedRotationBase = null;
+        if (loaded is not { IsConfigured: true } ||
+            AppStore.MyDrCredentialsMatch(loaded, pending) ||
+            loaded.ConnectionId != rotationBase.ConnectionId ||
+            !string.Equals(loaded.ClientId, rotationBase.ClientId, StringComparison.Ordinal) ||
+            !string.Equals(loaded.RefreshToken, rotationBase.RefreshToken, StringComparison.Ordinal))
+        {
+            if (loaded is not null && !AppStore.MyDrCredentialsMatch(loaded, pending))
+                _log.Info("MyDR", "Pominięto niezapisany odnowiony Refresh Token, ponieważ zapisano nowe dane dostępowe.");
+            return loaded;
+        }
+
+        var merged = new MyDrCredentials
+        {
+            ConnectionId = loaded.ConnectionId,
+            ClientId = loaded.ClientId,
+            ClientSecret = loaded.ClientSecret,
+            RefreshToken = pending.RefreshToken
+        };
+        try
+        {
+            if (!_store.TryReplaceMyDrCredentials(loaded, merged)) return loaded;
+            _log.Info("MyDR", "Zapisano odnowiony Refresh Token razem z nowymi ustawieniami MyDR.");
+        }
+        catch (Exception exception) when (exception is System.IO.IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            _unsavedRotatedCredentials = merged.Snapshot();
+            _unsavedRotationBase = loaded.Snapshot();
+            _log.Error("MyDR", "Nie zapisano odnowionego Refresh Tokena na dysku. Zapis zostanie ponowiony.", exception);
+        }
+        return merged;
     }
 
     public Task RefreshNowAsync(CancellationToken cancellationToken = default) =>
@@ -380,6 +461,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                     credentials,
                     token,
                     syncToken));
+            lock (_lifecycleGate) _activeApiClient = client;
             await client.AuthenticateAsync(syncToken).ConfigureAwait(false);
 
             var currentMonth = new DateOnly(today.Year, today.Month, 1);
@@ -482,9 +564,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
             WithCurrentState(configurationVersionAtStart, () =>
             {
                 var candidate = _state.Snapshot();
-                candidate.Visits = newCache;
+                var retentionStart = currentMonth.AddMonths(-(ArchivedMonthsRetention - 1));
+                candidate.Visits = MergeVisitCache(candidate.Visits, newCache, firstVisibleMonth, retentionStart);
                 candidate.Months = MyDrMonthArchive.Merge(candidate.Months, summaries, firstVisibleMonth,
-                    currentMonth.AddMonths(-(ArchivedMonthsRetention - 1)));
+                    retentionStart);
                 candidate.LastSuccessfulSyncUtc = completedAtUtc;
                 candidate.ApiBlockedUntilUtc = null;
                 candidate.LastError = string.Empty;
@@ -536,17 +619,37 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 partial.Count > checkpointedVisitCount)
                 TrySaveVisitCacheCheckpoint(configurationVersionAtStart, partial);
             linkedConfiguration?.Dispose();
+            // Przed zwolnieniem blokady: zapis w oknie ustawień nie może się
+            // wcisnąć między niego a ponowienie zapisu odnowionego tokena.
+            TryPersistUnsavedRotatedCredentials();
             lock (_lifecycleGate)
             {
+                _activeApiClient = null;
                 Volatile.Write(ref _isSynchronizing, 0);
                 _syncGate.Release();
             }
 
-            TryPersistUnsavedRotatedCredentials();
             CompleteOperation();
             RaiseStateChanged();
             if (!IsDisposed) Start();
         }
+    }
+
+    // Przeliczony zakres jest autorytatywny (wizyty usunięte lub już
+    // niewykonane znikają), ale starsze wpisy zostają: codzienna synchronizacja
+    // nie może kasować cache, z którego korzysta uzupełnianie historii.
+    // Wpisy starsze niż archiwum podsumowań są usuwane.
+    internal static Dictionary<long, MyDrCachedVisit> MergeVisitCache(
+        IReadOnlyDictionary<long, MyDrCachedVisit> existing,
+        IReadOnlyDictionary<long, MyDrCachedVisit> computed,
+        DateOnly computedFrom,
+        DateOnly retentionStart)
+    {
+        var merged = existing
+            .Where(pair => pair.Value.VisitDate < computedFrom && pair.Value.VisitDate >= retentionStart)
+            .ToDictionary(pair => pair.Key, pair => pair.Value);
+        foreach (var pair in computed) merged[pair.Key] = pair.Value;
+        return merged;
     }
 
     // Ponawia odczyt historii MyDR, która przy starcie była nieczytelna
@@ -626,6 +729,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
             {
                 // MyDR unieważnił już poprzedni Refresh Token. Zachowujemy nowy
                 // w pamięci, aby nie stracić dostępu, i ponawiamy zapis później.
+                // Przy kolejnej rotacji plik nadal zawiera dane sprzed pierwszej
+                // nieudanej próby, więc punkt odniesienia pozostaje bez zmian.
+                if (_unsavedRotatedCredentials is null || _unsavedRotationBase is null)
+                    _unsavedRotationBase = credentials.Snapshot();
                 _credentials = updated.Snapshot();
                 _unsavedRotatedCredentials = updated.Snapshot();
                 _log.Error("MyDR", "Nie zapisano odnowionego Refresh Tokena na dysku. Zapis zostanie ponowiony.", exception);
@@ -639,6 +746,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             }
             _credentials = updated.Snapshot();
             _unsavedRotatedCredentials = null;
+            _unsavedRotationBase = null;
             _log.Info("MyDR", "Bezpiecznie zapisano odnowiony Refresh Token.");
             return updated;
         }
@@ -651,9 +759,14 @@ internal sealed class MyDrSynchronizationService : IDisposable
             if (_unsavedRotatedCredentials is not { } pending) return;
             try
             {
-                if (_store.TryReplaceMyDrCredentials(pending.ConnectionId, pending))
+                // Porównanie z całą zawartością pliku sprzed rotacji: jeśli
+                // użytkownik zapisał w międzyczasie nowe dane, wygrywają one.
+                if (_unsavedRotationBase is { } rotationBase && _store.TryReplaceMyDrCredentials(rotationBase, pending))
                     _log.Info("MyDR", "Zapisano wcześniej niezapisany Refresh Token.");
+                else
+                    _log.Info("MyDR", "Pominięto zapis odłożonego Refresh Tokena, ponieważ dane dostępowe zostały zmienione.");
                 _unsavedRotatedCredentials = null;
+                _unsavedRotationBase = null;
             }
             catch (Exception exception)
             {
@@ -978,12 +1091,18 @@ internal sealed class MyDrSynchronizationService : IDisposable
         CancelTimerWithoutNotification();
         lock (_configurationGate) _configurationChanged.Cancel();
         // Zwykłe zapytania kończą się od razu po anulowaniu. Trwającej wymiany
-        // Refresh Tokena nie przerywamy, więc chwilę czekamy na jej zakończenie
-        // i zapis nowego tokena (znacznie krócej niż 60 s, na które czeka
-        // pomocnik aktualizacji).
+        // Refresh Tokena nie przerywamy: czekamy na nią dłużej niż jej własny
+        // limit czasu, aby nowy token zdążył trafić na dysk. Bez trwającej
+        // wymiany czekamy tylko chwilę na zapis postępu synchronizacji. Łącznie
+        // mniej niż 60 s, na które czeka pomocnik aktualizacji.
         // Kontynuacje używają ConfigureAwait(false), więc oczekiwanie w wątku UI
         // nie powoduje zakleszczenia.
-        if (IsSynchronizing && !SpinWait.SpinUntil(() => !IsSynchronizing, ShutdownAuthenticationWait))
+        MyDrApiClient? activeClient;
+        lock (_lifecycleGate) activeClient = _activeApiClient;
+        if (activeClient is { IsOAuthExchangeInFlight: true } &&
+            !SpinWait.SpinUntil(() => !activeClient.IsOAuthExchangeInFlight, ShutdownOAuthExchangeWait))
+            _log.Warning("MyDR", "Wymiana Refresh Tokena MyDR nie zakończyła się przed zamknięciem aplikacji.");
+        if (IsSynchronizing && !SpinWait.SpinUntil(() => !IsSynchronizing, ShutdownSynchronizationWait))
             _log.Warning("MyDR", "Odświeżanie MyDR nie zakończyło się przed zamknięciem aplikacji.");
         TryPersistUnsavedRotatedCredentials();
 

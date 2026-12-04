@@ -877,10 +877,23 @@ internal sealed class SettingsWindow : Window
             // Odczyt i zapis odbywają się pod tą samą blokadą co synchronizacja.
             // Dzięki temu rotacja Refresh Tokena nie może zostać nadpisana
             // wartością odczytaną chwilę wcześniej przez okno ustawień.
-            var latestCredentials = _store.LoadMyDrCredentials();
+            var latestCredentials = _store.LoadMyDrCredentials(out var credentialsUnreadable);
             var savedCredentials = latestCredentials is not null && latestCredentials.IsConfigured
                 ? latestCredentials
                 : null;
+            // Nieczytelny plik nie oznacza nowego konta: nowy identyfikator
+            // połączenia skasowałby całą historię obrotu i cache wizyt.
+            var historyConnectionId = Guid.Empty;
+            if (credentialsUnreadable)
+            {
+                if (!_myDr.TryGetHistoryConnectionId(out historyConnectionId, out var knownClientId))
+                {
+                    validationError = "Nie udało się odczytać zapisanych danych MyDR ani historii obrotu. Spróbuj ponownie za chwilę; dane nie zostały usunięte.";
+                    return false;
+                }
+                if (knownClientId is not null && !string.Equals(clientId, knownClientId, StringComparison.Ordinal))
+                    historyConnectionId = Guid.Empty;
+            }
             var clientSecret = string.IsNullOrWhiteSpace(enteredClientSecret)
                 ? savedCredentials?.ClientSecret ?? string.Empty
                 : enteredClientSecret;
@@ -909,9 +922,12 @@ internal sealed class SettingsWindow : Window
             // historii obrotu i cache wizyt potrzebnych raportom.
             var sameAccount = savedCredentials is not null &&
                               string.Equals(clientId, savedCredentials.ClientId, StringComparison.Ordinal);
+            var connectionId = sameAccount
+                ? savedCredentials!.ConnectionId
+                : historyConnectionId != Guid.Empty ? historyConnectionId : Guid.NewGuid();
             var credentials = new MyDrCredentials
             {
-                ConnectionId = sameAccount ? savedCredentials!.ConnectionId : Guid.NewGuid(),
+                ConnectionId = connectionId,
                 ClientId = clientId,
                 ClientSecret = clientSecret,
                 RefreshToken = refreshToken
