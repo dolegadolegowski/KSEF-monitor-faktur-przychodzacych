@@ -12,8 +12,9 @@ using KsefMonitor;
 internal static class Program
 {
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--screenshots") return Screenshots.Run(args[1]);
         var original = new InvoiceLine("1", new string('W', 12000) + " koniec", "1", "szt.",
             "100.00", "", "10.00", "100.00", "123.00", "23.00", "23");
         var lines = InvoiceDetailsWindow.PreparePrintableLines([original], true, false);
