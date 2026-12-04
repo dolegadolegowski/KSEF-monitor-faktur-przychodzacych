@@ -653,14 +653,21 @@ static void TestSellerKeywordBoundaries()
     Require(Category("MAGAZYN MEDYCZNY SP. Z O.O.") == CostCategory.Other, "„GAZ” w środku wyrazu oznacza lokal i media.");
     Require(Category("Gazeta Lokalna") == CostCategory.Other, "„GAZ” na początku innego wyrazu oznacza lokal i media.");
     Require(Category("Linea Meble") == CostCategory.Other, "„INEA” w środku wyrazu oznacza lokal i media.");
-    Require(Category("Medi Plus Sp. z o.o.") == CostCategory.Premises, "Pełny wyraz „PLUS” przestał oznaczać operatora.");
+    Require(Category("MEDI PLUS SP. Z O.O.") == CostCategory.Other && Category("Dental Plus") == CostCategory.Other &&
+            Category("Fun Play Med") == CostCategory.Other && Category("Orange Med s.c.") == CostCategory.Other,
+        "Wyraz „PLUS”, „PLAY” lub „ORANGE” w nazwie przychodni oznacza lokal i media.");
+    Require(Category("Medi Plus Medical Sp. z o.o.") == CostCategory.Medical, "Przychodnia z „PLUS” nie trafia do kategorii medycznej.");
     Require(Category("Grupczyk Usługi") == CostCategory.Other, "„UPC” w środku wyrazu oznacza lokal i media.");
     Require(Category("PGNiG Obrót Detaliczny") == CostCategory.Premises &&
             Category("Polska Spółka Gazownictwa") == CostCategory.Premises &&
             Category("E.ON Polska S.A.") == CostCategory.Premises &&
             Category("Energa Obrót") == CostCategory.Premises &&
             Category("Tauron Sprzedaż sp. z o.o.") == CostCategory.Premises &&
-            Category("P4 Sp. z o.o.") == CostCategory.Premises,
+            Category("P4 Sp. z o.o.") == CostCategory.Premises &&
+            Category("Polkomtel Sp. z o.o.") == CostCategory.Premises &&
+            Category("Orange Polska S.A.") == CostCategory.Premises &&
+            Category("POLENERGIA OBROT S.A.") == CostCategory.Premises &&
+            Category("Polenergia Obrót S.A.") == CostCategory.Premises,
         "Dostawca mediów nie jest rozpoznawany po słowie kluczowym.");
     Require(Category("Polpharma S.A.") == CostCategory.Medical && Category("Apteka Pod Lipami") == CostCategory.Medical &&
             Category("Hurtownia Medyczna Zdrowie") == CostCategory.Medical,

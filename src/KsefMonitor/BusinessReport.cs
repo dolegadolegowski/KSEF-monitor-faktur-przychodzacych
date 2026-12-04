@@ -66,10 +66,12 @@ internal sealed class SellerClassifier
         "FARMAC*", "APTEK*", "HURTOWNIA MEDYCZN*", "*MEDICAL*", "*PHARMA*", "LABORATORI*", "DIAGNOSTYK*", "SPRZET MEDYCZN*"
     ];
 
+    // Operatorów Plus i Play rozpoznajemy po nazwach prawnych (POLKOMTEL, P4),
+    // bo same „PLUS”/„PLAY” często występują w nazwach przychodni.
     private static readonly string[] PremisesKeywords =
     [
-        "ENERG*", "TAURON", "PGE", "ENEA", "INNOGY", "E.ON", "PGNIG", "GAZ", "GAZOWNI*", "WODOCIAG*", "WODNO*", "CIEPL*",
-        "ORANGE", "T-MOBILE", "PLAY", "P4", "POLKOMTEL", "PLUS", "NETIA", "VECTRA", "UPC", "INEA", "CZYNSZ*",
+        "ENERG*", "POLENERGIA", "TAURON", "PGE", "ENEA", "INNOGY", "E.ON", "PGNIG", "GAZ", "GAZOWNI*", "WODOCIAG*", "WODNO*",
+        "CIEPL*", "ORANGE POLSKA", "T-MOBILE", "P4", "POLKOMTEL", "NETIA", "VECTRA", "UPC", "INEA", "CZYNSZ*",
         "NIERUCHOMOSC*", "WSPOLNOTA MIESZKANIOWA", "SPOLDZIELNIA MIESZKANIOWA"
     ];
 
