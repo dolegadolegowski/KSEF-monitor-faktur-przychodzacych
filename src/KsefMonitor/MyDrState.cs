@@ -119,28 +119,52 @@ internal sealed class MyDrState
 
 internal static class MyDrMonthArchive
 {
-    // Nowa migawka zastępuje przeliczony zakres, a starsze, wcześniej
-    // poprawnie obliczone miesiące zostają zachowane jako archiwum raportów.
+    // Nowa migawka zastępuje wyłącznie miesiące faktycznie przeliczone.
+    // Pozostałe (starsze, zamrożone po wyjściu z okna dziennej synchronizacji,
+    // albo nieobjęte uzupełnianiem historii) zostają w archiwum raportów —
+    // węższe okno nie może ich skasować ani wyzerować.
     public static Dictionary<string, MyDrMonthSummary> Merge(
         IReadOnlyDictionary<string, MyDrMonthSummary> previous,
         IReadOnlyDictionary<string, MyDrMonthSummary> computed,
-        DateOnly firstComputedMonth,
         DateOnly oldestRetainedMonth)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(computed);
         var result = new Dictionary<string, MyDrMonthSummary>(StringComparer.Ordinal);
-        var firstComputed = new DateOnly(firstComputedMonth.Year, firstComputedMonth.Month, 1);
         var oldestRetained = new DateOnly(oldestRetainedMonth.Year, oldestRetainedMonth.Month, 1);
         foreach (var (key, summary) in previous)
         {
             if (summary is null || !MyDrMonthKey.TryParse(key, out var year, out var month)) continue;
-            var first = new DateOnly(year, month, 1);
-            if (first >= firstComputed || first < oldestRetained) continue;
+            if (new DateOnly(year, month, 1) < oldestRetained || computed.ContainsKey(key)) continue;
             result[key] = summary.Snapshot();
         }
         foreach (var (key, summary) in computed) result[key] = summary.Snapshot();
         return result;
+    }
+}
+
+internal static class MyDrVisitCacheMerge
+{
+    // Wylistowane zakresy są autorytatywne (wizyty usunięte lub już
+    // niewykonane znikają), ale wszystkie wpisy spoza nich zostają: dzienna
+    // synchronizacja ani uzupełnianie historii nie mogą kasować cache innych
+    // miesięcy. Wpisy starsze niż archiwum podsumowań są usuwane.
+    public static Dictionary<long, MyDrCachedVisit> Merge(
+        IReadOnlyDictionary<long, MyDrCachedVisit> existing,
+        IReadOnlyDictionary<long, MyDrCachedVisit> computed,
+        IReadOnlyList<MyDrListingRange> listedRanges,
+        DateOnly retentionStart)
+    {
+        ArgumentNullException.ThrowIfNull(existing);
+        ArgumentNullException.ThrowIfNull(computed);
+        ArgumentNullException.ThrowIfNull(listedRanges);
+        var merged = existing
+            .Where(pair => pair.Value is not null &&
+                           pair.Value.VisitDate >= retentionStart &&
+                           !listedRanges.Any(range => range.Contains(pair.Value.VisitDate)))
+            .ToDictionary(pair => pair.Key, pair => pair.Value);
+        foreach (var pair in computed) merged[pair.Key] = pair.Value;
+        return merged;
     }
 }
 
@@ -438,21 +462,72 @@ internal sealed class MyDrCachedVisit
     };
 }
 
+internal enum MyDrVisitCacheDecision
+{
+    Fetch,
+    // Ten sam stan i ten sam latest_modification.
+    ReuseUnchanged,
+    // Wizyta archiwalna — MyDR nie pozwala jej już modyfikować.
+    ReuseArchived,
+    // Przejście z rozliczonej wizyty (ZAKOŃCZONA/ZAMKNIĘTA) do ZAMKNIĘTA lub
+    // ARCHIWALNA w miesiącu starszym niż bieżący.
+    ReusePerformedTransition
+}
+
 internal static class MyDrVisitCachePolicy
 {
-    public static bool CanReuse(
+    public static MyDrVisitCacheDecision Decide(
         MyDrVisit visit,
         DateOnly visitDate,
         MyDrCachedVisit? cached,
+        DateOnly currentMonth,
         bool forceRefresh = false)
     {
         ArgumentNullException.ThrowIfNull(visit);
-        if (forceRefresh || cached is null || string.IsNullOrWhiteSpace(visit.LatestModification)) return false;
+        if (cached is null || cached.VisitId != visit.Id || cached.VisitDate != visitDate)
+            return MyDrVisitCacheDecision.Fetch;
 
-        return cached.VisitId == visit.Id &&
-               cached.VisitDate == visitDate &&
-               string.Equals(cached.State, visit.State?.Trim() ?? string.Empty, StringComparison.Ordinal) &&
-               string.Equals(cached.LatestModification, visit.LatestModification, StringComparison.Ordinal);
+        // Według dokumentacji API wizyty archiwalnej nie można modyfikować, więc
+        // jej usług nie pobieramy ponownie — także przy pełnym przeliczeniu.
+        if (MyDrVisitStateClassifier.IsArchived(cached.State)) return MyDrVisitCacheDecision.ReuseArchived;
+        if (forceRefresh || string.IsNullOrWhiteSpace(visit.LatestModification)) return MyDrVisitCacheDecision.Fetch;
+
+        var state = visit.State?.Trim() ?? string.Empty;
+        if (string.Equals(cached.State, state, StringComparison.Ordinal))
+            return string.Equals(cached.LatestModification, visit.LatestModification, StringComparison.Ordinal)
+                ? MyDrVisitCacheDecision.ReuseUnchanged
+                : MyDrVisitCacheDecision.Fetch;
+
+        // ZAKOŃCZONA/ZAMKNIĘTA → ZAMKNIĘTA/ARCHIWALNA zmienia latest_modification,
+        // a nie usługi: rozliczona wizyta jest już tylko zamykana. W zamkniętych
+        // miesiącach takie przejście nie kosztuje zapytania. Wyjście z DO
+        // ROZLICZENIA/OCZEKUJE NA PŁATNOŚĆ (moment korekt usług i cen) oraz każda
+        // zmiana w bieżącym miesiącu wymagają ponownego pobrania — inaczej
+        // błędna kwota zostałaby zamrożona w archiwum miesiąca.
+        var firstOfCurrentMonth = new DateOnly(currentMonth.Year, currentMonth.Month, 1);
+        return visitDate < firstOfCurrentMonth &&
+               MyDrVisitStateClassifier.IsSettled(cached.State) &&
+               MyDrVisitStateClassifier.IsClosedOrArchived(state)
+            ? MyDrVisitCacheDecision.ReusePerformedTransition
+            : MyDrVisitCacheDecision.Fetch;
+    }
+
+    // Wpis cache do ponownego użycia: kwota i liczba usług z cache, a stan i
+    // znacznik z bieżącej listy, aby kolejne synchronizacje trafiały w cache.
+    public static MyDrCachedVisit? TryReuse(
+        MyDrVisit visit,
+        DateOnly visitDate,
+        MyDrCachedVisit? cached,
+        DateOnly currentMonth,
+        bool forceRefresh = false)
+    {
+        var decision = Decide(visit, visitDate, cached, currentMonth, forceRefresh);
+        if (decision == MyDrVisitCacheDecision.Fetch) return null;
+        var reused = cached!.Snapshot();
+        reused.State = visit.State?.Trim() ?? string.Empty;
+        // Pusty znacznik z listy nie może nadpisać znanego (archiwalna wizyta).
+        if (!string.IsNullOrWhiteSpace(visit.LatestModification)) reused.LatestModification = visit.LatestModification;
+        return reused;
     }
 }
 

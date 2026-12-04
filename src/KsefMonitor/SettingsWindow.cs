@@ -36,8 +36,10 @@ internal sealed class SettingsWindow : Window
     private readonly TextBlock _myDrLastSuccess = new();
     private readonly TextBlock _myDrNextAttempt = new();
     private readonly TextBlock _myDrLastError = new();
+    private readonly TextBlock _myDrRequestUsage = new();
     private readonly Button _myDrSaveButton = new();
     private readonly Button _myDrRefreshButton = new();
+    private readonly Button _myDrRecomputeMonthButton = new();
     private readonly Button _myDrCancelButton = new() { Content = "Anuluj pobieranie", IsEnabled = false };
     private readonly Button _myDrDeleteButton = new();
     private readonly TextBlock _updateStatus = new();
@@ -328,11 +330,22 @@ internal sealed class SettingsWindow : Window
         actions.Children.Add(_myDrSaveButton);
 
         _myDrRefreshButton.Content = "Odśwież teraz";
-        _myDrRefreshButton.ToolTip = "Pełne przeliczenie bieżącego i trzech poprzednich miesięcy. Starszą historię obrotu pobierzesz w zakładce Raporty. Może wykonać po jednym zapytaniu o usługi dla każdej rozliczonej wizyty.";
+        _myDrRefreshButton.ToolTip = "Odświeża bieżący i poprzedni miesiąc przyrostowo: pobiera listę wizyt i szczegóły usług tylko nowych lub zmienionych wizyt (zwykle kilka–kilkadziesiąt zapytań). Starsze miesiące są zachowane w archiwum; brakującą historię pobierzesz w zakładce Raporty.";
         _myDrRefreshButton.Padding = new Thickness(14, 7, 14, 7);
         _myDrRefreshButton.Margin = new Thickness(0, 0, 10, 8);
-        _myDrRefreshButton.Click += async (_, _) => await RefreshMyDrNowAsync().ConfigureAwait(true);
+        _myDrRefreshButton.Click += async (_, _) => await RunMyDrManualOperationAsync(
+            _myDr.RefreshNowAsync,
+            "Pobieranie obrotu z MyDR…",
+            "Dane MyDR zostały odświeżone.").ConfigureAwait(true);
         actions.Children.Add(_myDrRefreshButton);
+        // Pełne, kontrolne przeliczenie jest osobną, potwierdzaną akcją i obejmuje
+        // tylko bieżący miesiąc — nigdy nie uruchamia się automatycznie.
+        _myDrRecomputeMonthButton.Content = "Przelicz bieżący miesiąc od nowa";
+        _myDrRecomputeMonthButton.ToolTip = "Kontrolnie pobiera ponownie usługi wszystkich wykonanych wizyt bieżącego miesiąca (poza archiwalnymi), z pominięciem cache. Kosztuje ok. jedno zapytanie na wizytę — przed startem zobaczysz szacunek.";
+        _myDrRecomputeMonthButton.Padding = new Thickness(14, 7, 14, 7);
+        _myDrRecomputeMonthButton.Margin = new Thickness(0, 0, 10, 8);
+        _myDrRecomputeMonthButton.Click += async (_, _) => await RecomputeMyDrCurrentMonthAsync().ConfigureAwait(true);
+        actions.Children.Add(_myDrRecomputeMonthButton);
         _myDrCancelButton.Margin = new Thickness(0, 0, 10, 8);
         _myDrCancelButton.Padding = new Thickness(14, 7, 14, 7);
         _myDrCancelButton.Click += async (_, _) => await _myDr.CancelCurrentSynchronizationAsync().ConfigureAwait(true);
@@ -363,12 +376,13 @@ internal sealed class SettingsWindow : Window
         var statusPanel = new Grid();
         statusPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
         statusPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (var i = 0; i < 5; i++) statusPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        for (var i = 0; i < 6; i++) statusPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         AddStatusRow(statusPanel, "Dane dostępowe", _myDrCredentialsStatus, 0);
         AddStatusRow(statusPanel, "Ostatnia próba", _myDrLastAttempt, 1);
         AddStatusRow(statusPanel, "Ostatni sukces", _myDrLastSuccess, 2);
         AddStatusRow(statusPanel, "Kolejna próba", _myDrNextAttempt, 3);
         AddStatusRow(statusPanel, "Ostatni błąd", _myDrLastError, 4);
+        AddStatusRow(statusPanel, "Limit API MyDR", _myDrRequestUsage, 5);
         Grid.SetRow(statusPanel, 3);
         root.Children.Add(statusPanel);
 
@@ -960,26 +974,98 @@ internal sealed class SettingsWindow : Window
         return true;
     }
 
-    private async Task RefreshMyDrNowAsync()
+    private async Task RecomputeMyDrCurrentMonthAsync()
+    {
+        // Najpierw zapisujemy dane z formularza: szacunek i potwierdzony koszt
+        // muszą dotyczyć konta (cache, archiwum), na którym przeliczenie
+        // faktycznie się wykona. Zapis wstrzymuje harmonogram do startu operacji.
+        if (!TrySaveMyDrSettings(restartScheduler: false, out var settingsChanged)) return;
+        var started = false;
+        try
+        {
+            started = await ConfirmAndRecomputeMyDrCurrentMonthAsync(settingsChanged).ConfigureAwait(true);
+        }
+        finally
+        {
+            // Operacja sama wznawia harmonogram; bez niej robimy to tutaj.
+            if (!started) _myDr.Start();
+        }
+    }
+
+    private async Task<bool> ConfirmAndRecomputeMyDrCurrentMonthAsync(bool settingsChanged)
+    {
+        if (settingsChanged) RefreshMyDrStatus();
+        MyDrRequestEstimate estimate;
+        try
+        {
+            estimate = _myDr.EstimateCurrentMonthRecompute();
+        }
+        catch (Exception exception)
+        {
+            _store.Log.Error("Ustawienia MyDR", "Nie udało się oszacować kosztu przeliczenia miesiąca MyDR.", exception);
+            SetMyDrActionStatus("Nie udało się przygotować przeliczenia. Spróbuj ponownie.", isError: true);
+            return false;
+        }
+
+        var usageLine = estimate.UsageLine;
+        if (!estimate.WithinManualLimit)
+        {
+            MessageBox.Show(
+                this,
+                estimate.RefusalMessage + "\n\n" + usageLine,
+                "Przelicz bieżący miesiąc od nowa",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return false;
+        }
+
+        var answer = MessageBox.Show(
+            this,
+            "Aplikacja pobierze ponownie z MyDR usługi wszystkich wykonanych wizyt bieżącego miesiąca, z pominięciem cache (wizyty archiwalne nie są pobierane ponownie). " +
+            "Użyj tego tylko, gdy kwota wygląda na nieaktualną — zwykłe „Odśwież teraz” wystarcza na co dzień.\n\n" +
+            $"Szacowany koszt: ok. {estimate.EstimatedRequests} zapytań (ok. 1 na wizytę + strony listy).\n{usageLine}\n" +
+            $"Bezpłatny pakiet MyDR to mniej niż {MyDrRequestBudget.MonthlyQuota} zapytań miesięcznie.\n\nKontynuować?",
+            "Przelicz bieżący miesiąc od nowa",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return false;
+
+        await RunMyDrManualOperationAsync(
+            _myDr.RecomputeCurrentMonthAsync,
+            "Przeliczanie bieżącego miesiąca MyDR…",
+            "Bieżący miesiąc MyDR został przeliczony od nowa.",
+            alreadySavedChanged: settingsChanged).ConfigureAwait(true);
+        return true;
+    }
+
+    // alreadySavedChanged != null: ustawienia zapisano już przed potwierdzeniem
+    // (wartość mówi, czy coś się zmieniło), więc nie zapisujemy ich ponownie.
+    private async Task RunMyDrManualOperationAsync(
+        Func<CancellationToken, Task> operation,
+        string progressText,
+        string successText,
+        bool? alreadySavedChanged = null)
     {
         CancellationTokenSource? timeout = null;
         try
         {
-            if (!TrySaveMyDrSettings(restartScheduler: false, out var changed)) return;
-            if (changed) SetMyDrActionStatus("Dane zapisano. Pobieranie obrotu z MyDR…", isError: false);
-            else SetMyDrActionStatus("Pobieranie obrotu z MyDR…", isError: false);
+            bool changed;
+            if (alreadySavedChanged is { } savedBefore) changed = savedBefore;
+            else if (!TrySaveMyDrSettings(restartScheduler: false, out changed)) return;
+            if (changed) SetMyDrActionStatus("Dane zapisano. " + progressText, isError: false);
+            else SetMyDrActionStatus(progressText, isError: false);
 
             SetMyDrBusy(true);
-            // Pierwsze przeliczenie może objąć cztery miesiące. Klient celowo
-            // rozkłada żądania w czasie, dlatego nie przerywamy bezpiecznego
-            // pobierania po dawnych pięciu minutach.
+            // Przeliczenie pełnego miesiąca może trwać kilkanaście minut: klient
+            // celowo rozkłada żądania w czasie, więc nie przerywamy go wcześniej.
             timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             _myDrCancellation = timeout;
             _myDrCancelButton.IsEnabled = true;
-            await _myDr.RefreshNowAsync(timeout.Token).ConfigureAwait(true);
+            await operation(timeout.Token).ConfigureAwait(true);
             if (!_isClosing)
             {
-                SetMyDrActionStatus("Dane MyDR zostały odświeżone.", isError: false);
+                SetMyDrActionStatus(successText, isError: false);
                 RefreshMyDrStatus();
             }
         }
@@ -1001,6 +1087,11 @@ internal sealed class SettingsWindow : Window
             exception.Message.Contains("już trwa", StringComparison.OrdinalIgnoreCase))
         {
             SetMyDrActionStatus("Odświeżanie MyDR już trwa w tle. Poczekaj na jego zakończenie.", isError: false);
+        }
+        catch (MyDrRequestBudgetException exception)
+        {
+            // Odmowa z powodu lokalnego limitu zapytań to nie awaria.
+            if (!_isClosing) SetMyDrActionStatus(exception.Message, isError: true);
         }
         catch (Exception exception)
         {
@@ -1074,6 +1165,10 @@ internal sealed class SettingsWindow : Window
             _myDrNextAttempt.Text = status.IsSynchronizing ? "Synchronizacja trwa…" : FormatMyDrDate(status.NextScheduledSyncUtc, "Nie zaplanowano");
             _myDrLastError.Text = string.IsNullOrWhiteSpace(status.LastError) ? "Brak" : SecretRedactor.Redact(status.LastError);
             _myDrLastError.Foreground = string.IsNullOrWhiteSpace(status.LastError) ? Brushes.DimGray : Brushes.Firebrick;
+            var usage = _myDr.GetRequestUsage();
+            var usageUnreadable = _myDr.IsRequestUsageUnreadable;
+            _myDrRequestUsage.Text = usageUnreadable ? MyDrRequestBudget.UsageUnreadableText : MyDrRequestBudget.FormatUsage(usage);
+            _myDrRequestUsage.Foreground = usageUnreadable || usage >= MyDrRequestBudget.AutomaticLimit ? Brushes.Firebrick : Brushes.DimGray;
             var busy = status.IsSynchronizing || _myDrCancellation is not null;
             SetMyDrBusy(busy);
             _myDrDeleteButton.IsEnabled = !busy && status.IsConfigured;
@@ -1270,6 +1365,7 @@ internal sealed class SettingsWindow : Window
         _myDrRefreshToken.IsEnabled = !busy;
         _myDrSaveButton.IsEnabled = !busy;
         _myDrRefreshButton.IsEnabled = !busy;
+        _myDrRecomputeMonthButton.IsEnabled = !busy;
         _myDrDeleteButton.IsEnabled = !busy && _savedMyDrConnectionId != Guid.Empty;
     }
 

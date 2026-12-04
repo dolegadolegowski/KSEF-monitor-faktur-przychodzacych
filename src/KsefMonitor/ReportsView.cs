@@ -208,7 +208,7 @@ internal sealed class ReportsView : UserControl
         _historyButton.Padding = new Thickness(10, 4, 10, 4);
         _historyButton.Margin = new Thickness(0, 0, 6, 0);
         _historyButton.Cursor = Cursors.Hand;
-        _historyButton.ToolTip = $"Jednorazowo pobiera z MyDR obrót brakujących miesięcy z ostatnich {ReportSettings.AllowedPeriods.Max()} miesięcy, aby wykres był kompletny.";
+        _historyButton.ToolTip = $"Jednorazowo pobiera z MyDR obrót tylko tych miesięcy z ostatnich {ReportSettings.AllowedPeriods.Max()}, których brakuje w historii, aby wykres był kompletny.";
         _historyButton.Click += async (_, _) => await ToggleHistoryAsync().ConfigureAwait(true);
         actions.Children.Add(_historyStatus);
         actions.Children.Add(_historyButton);
@@ -628,8 +628,8 @@ internal sealed class ReportsView : UserControl
         var missing = report.Months.Where(item => item.Revenue is null).Select(item => MonthShort(item.FirstDay)).ToList();
         if (missing.Count > 0)
             _notes.Children.Add(Message(
-                $"Brak danych MyDR dla: {string.Join(", ", missing)}. Codzienna synchronizacja przelicza bieżący i 3 poprzednie miesiące, " +
-                "a starsze zachowuje w archiwum. Brakującą historię pobierzesz przyciskiem „Uzupełnij historię MyDR”.",
+                $"Brak danych MyDR dla: {string.Join(", ", missing)}. Codzienna synchronizacja przelicza bieżący i poprzedni miesiąc, " +
+                $"a starsze zachowuje w archiwum. Brakującą historię (do {ReportSettings.AllowedPeriods.Max()} miesięcy wstecz) pobierzesz przyciskiem „Uzupełnij historię MyDR”.",
                 new Thickness(0, 6, 0, 0)));
         var missingKsef = report.Months.Where(item => !item.CostsKnown).Select(item => MonthShort(item.FirstDay)).ToList();
         if (missingKsef.Count > 0)
@@ -652,6 +652,15 @@ internal sealed class ReportsView : UserControl
             return;
         }
         _historyButton.Content = "Uzupełnij historię MyDR";
+        if (status.IsConfigured && _myDr.GetMissingHistoryMonths().Count == 0)
+        {
+            // Wszystkie miesiące okna raportów są w archiwum: przycisk nic by nie
+            // zrobił, więc go chowamy i mówimy dlaczego.
+            _historyButton.Visibility = Visibility.Collapsed;
+            _historyStatus.Text = _historyResultText ??
+                $"Historia MyDR z ostatnich {ReportSettings.AllowedPeriods.Max()} miesięcy jest kompletna — uzupełnianie nie jest potrzebne.";
+            return;
+        }
         _historyButton.IsEnabled = status.IsConfigured && !status.IsSynchronizing;
         _historyStatus.Text = status.IsSynchronizing ? "Trwa synchronizacja MyDR…" : _historyResultText ?? string.Empty;
     }
@@ -666,11 +675,48 @@ internal sealed class ReportsView : UserControl
         }
 
         var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+        MyDrRequestEstimate estimate;
+        try
+        {
+            estimate = _myDr.EstimateHistoryFill();
+        }
+        catch (Exception exception)
+        {
+            _store.Log.Warning("Raporty", "Nie udało się oszacować kosztu uzupełnienia historii MyDR.", exception);
+            _historyResultText = "Nie udało się przygotować uzupełniania historii. Spróbuj ponownie.";
+            UpdateHistoryButton();
+            return;
+        }
+        if (!estimate.IsNeeded)
+        {
+            _historyResultText = null;
+            UpdateHistoryButton();
+            return;
+        }
+
+        var monthsText = string.Join(", ", estimate.Months.Select(MonthShort));
+        var usageLine = estimate.UsageLine;
+        if (!estimate.WithinManualLimit)
+        {
+            MessageBox.Show(
+                owner,
+                $"Brakujące miesiące: {monthsText}.\n\n" +
+                estimate.RefusalMessage + "\n\n" + usageLine,
+                "Uzupełnianie historii MyDR",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        // Szacunek: ok. 1 zapytanie na każdą wykonaną wizytę brakujących
+        // miesięcy (średnia z archiwum) + strony listy + ewentualne logowanie.
         var answer = MessageBox.Show(
             owner,
-            $"Aplikacja pobierze z MyDR wizyty z ostatnich {ReportSettings.AllowedPeriods.Max()} miesięcy i przeliczy obrót miesięcy, których jeszcze nie ma w historii.\n\n" +
-            "Każda wcześniej nieprzeliczona wizyta to jedno zapytanie do MyDR (np. 500 wizyt miesięcznie ≈ 4 000 zapytań). " +
-            "Bezpłatny pakiet MyDR obejmuje ok. 5 000 zapytań miesięcznie, a pobieranie może potrwać kilkadziesiąt minut. " +
+            $"Aplikacja pobierze z MyDR tylko brakujące lub niepełne miesiące: {monthsText}. Miesiące kompletne w historii nie są pobierane ponownie " +
+            "(niepełny to miesiąc policzony ostatni raz przed swoim końcem, np. gdy aplikacja nie działała przez cały kolejny miesiąc).\n\n" +
+            $"Szacowany koszt: ok. {estimate.EstimatedRequests} zapytań — ok. 1 zapytanie na każdą wykonaną wizytę brakujących miesięcy plus strony listy wizyt.\n" +
+            $"{usageLine}\n" +
+            $"Bezpłatny pakiet MyDR to mniej niż {MyDrRequestBudget.MonthlyQuota} zapytań miesięcznie, a pobieranie może potrwać kilkanaście–kilkadziesiąt minut. " +
             "Wystarczy zrobić to raz — później aplikacja sama zachowuje kolejne miesiące.\n\nKontynuować?",
             "Uzupełnianie historii MyDR",
             MessageBoxButton.YesNo,
@@ -684,8 +730,12 @@ internal sealed class ReportsView : UserControl
         UpdateHistoryButton();
         try
         {
-            await _myDr.RefreshHistoryAsync(_historyCancellation.Token).ConfigureAwait(true);
-            _historyResultText = $"Historia MyDR uzupełniona ({DateTime.Now:HH:mm}).";
+            var filledMonths = await _myDr.RefreshHistoryAsync(_historyCancellation.Token).ConfigureAwait(true);
+            _historyResultText = filledMonths > 0
+                ? $"Historia MyDR uzupełniona ({DateTime.Now:HH:mm})."
+                : _myDr.GetMissingHistoryMonths().Count == 0
+                    ? "Historia MyDR jest już kompletna — nie wysłano żadnego zapytania."
+                    : "Nie uzupełniono historii MyDR (operację przerwano). Spróbuj ponownie.";
         }
         catch (OperationCanceledException)
         {

@@ -105,6 +105,8 @@ await TestMyDrRetryAndPacingAsync();
 await UpdaterSmokeTests.RunAsync(Require);
 CompatibilitySmokeTests.Run(Require);
 await CompatibilitySmokeTests.RunAsync(Require);
+MyDrBudgetSmokeTests.Run(Require);
+await MyDrBudgetSmokeTests.RunAsync(Require);
 
 Console.WriteLine("KSeFMonitor smoke tests: OK");
 return 0;
@@ -703,7 +705,7 @@ static void TestMyDrMonthArchive()
         ["2026-09"] = Month(2026, 9, 40m),
         ["2026-12"] = Month(2026, 12, 50m)
     };
-    var merged = MyDrMonthArchive.Merge(previous, computed, new DateOnly(2026, 9, 1), new DateOnly(2025, 1, 1));
+    var merged = MyDrMonthArchive.Merge(previous, computed, new DateOnly(2025, 1, 1));
     Require(!merged.ContainsKey("2024-11") && merged["2025-12"].GrossAmount == 2m && merged["2026-08"].GrossAmount == 3m &&
             merged["2026-09"].GrossAmount == 40m && merged["2026-12"].GrossAmount == 50m && merged.Count == 4,
         "Archiwum MyDR nie zachowuje starszych miesięcy albo nie zastępuje przeliczonego zakresu.");
@@ -1147,15 +1149,16 @@ static void TestApiTrafficPolicies()
         LatestModification = "2026-08-02T12:00:00",
         GrossAmount = 100m
     };
-    Require(MyDrVisitCachePolicy.CanReuse(visit, new DateOnly(2026, 8, 2), cached),
+    var currentMonth = new DateOnly(2026, 8, 1);
+    Require(MyDrVisitCachePolicy.TryReuse(visit, new DateOnly(2026, 8, 2), cached, currentMonth) is { GrossAmount: 100m },
         "Niezmieniona wizyta MyDR nie korzysta z cache i generowałaby zbędny GET usług.");
-    Require(!MyDrVisitCachePolicy.CanReuse(visit, new DateOnly(2026, 8, 2), cached, forceRefresh: true),
-        "Ręczne pełne odświeżenie MyDR nie omija cache wizyt.");
+    Require(MyDrVisitCachePolicy.TryReuse(visit, new DateOnly(2026, 8, 2), cached, currentMonth, forceRefresh: true) is null,
+        "Pełne przeliczenie miesiąca MyDR nie omija cache wizyt.");
     visit.LatestModification = "2026-08-02T12:01:00";
-    Require(!MyDrVisitCachePolicy.CanReuse(visit, new DateOnly(2026, 8, 2), cached),
+    Require(MyDrVisitCachePolicy.TryReuse(visit, new DateOnly(2026, 8, 2), cached, currentMonth) is null,
         "Zmieniona wizyta MyDR błędnie korzysta z nieaktualnego cache.");
     visit.LatestModification = string.Empty;
-    Require(!MyDrVisitCachePolicy.CanReuse(visit, new DateOnly(2026, 8, 2), cached),
+    Require(MyDrVisitCachePolicy.TryReuse(visit, new DateOnly(2026, 8, 2), cached, currentMonth) is null,
         "Wizyta bez znacznika modyfikacji nie może bezpiecznie korzystać z cache.");
 
     Require(KsefXmlDownloadPolicy.ShouldStopQueue(HttpStatusCode.Unauthorized) &&
@@ -1325,7 +1328,7 @@ static async Task TestMyDrProtocolAsync()
         {
             var query = ParseForm((message.RequestUri?.Query ?? string.Empty).TrimStart('?'));
             Require(query["visit_kind"] == "Prywatna" && query["date_from"] == "2026-08-01" &&
-                    query["date_to"] == "2026-08-31" && query["page_size"] == "100",
+                    query["date_to"] == "2026-08-31" && query["page_size"] == "500",
                 "Lista wizyt MyDR nie używa poprawnego rodzaju lub zakresu dat.");
             var page = int.Parse(query["page"], CultureInfo.InvariantCulture);
             requestedPages.Add(page);

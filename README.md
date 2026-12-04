@@ -6,7 +6,7 @@ Aktualny etap: działająca wersja `0.9.1`. Aplikacja łączy się wyłącznie z
 
 ## Zaimplementowane
 
-- zakładka `Raporty` z wykresem ostatnich miesięcy: przychód MyDR, koszty KSeF, dochód i marża, koszty od lekarzy oddzielone od pozostałych, wynik na lekarza, struktura kosztów, dostawcy z kategoriami i eksport CSV; historia MyDR może zostać uzupełniona do 12 miesięcy;
+- zakładka `Raporty` z wykresem ostatnich miesięcy: przychód MyDR, koszty KSeF, dochód i marża, koszty od lekarzy oddzielone od pozostałych, wynik na lekarza, struktura kosztów, dostawcy z kategoriami i eksport CSV; okres 3 lub 6 miesięcy, a brakujące miesiące historii MyDR (do 6) można jednorazowo uzupełnić;
 - lokalna wyszukiwarka, filtry NOWE/korekt/waluty i odrębna suma widocznych wyników;
 - zachowanie sortowania, zaznaczenia i przewinięcia listy przy odświeżeniu;
 - widoczne daty poprawnej aktualizacji KSeF i MyDR oraz komunikaty pustej listy;
@@ -27,8 +27,9 @@ Aktualny etap: działająca wersja `0.9.1`. Aplikacja łączy się wyłącznie z
 - nagłówek `Obrót MyDR` dla wybranego miesiąca;
 - popup po najechaniu na kwotę `Obrót MyDR`, pokazujący miesięczny obrót według lekarza/personelu; osoby z saldem równym dokładnie `0,00 PLN` są pomijane, a korekty ujemne pozostają widoczne;
 - osobne połączenie OAuth MyDR używające wyłącznie Client ID, Client Secret i Refresh Tokena;
-- dzienna synchronizacja MyDR według dnia w strefie Europe/Warsaw oraz ręczne wymuszenie w ustawieniach;
-- bezpieczna obsługa rotacji Refresh Tokena oraz przyrostowe przeliczanie nowych lub zmienionych wizyt we wszystkich czterech miesiącach;
+- dzienna synchronizacja MyDR według dnia w strefie Europe/Warsaw oraz ręczne, przyrostowe odświeżenie w ustawieniach;
+- bezpieczna obsługa rotacji Refresh Tokena oraz przyrostowe przeliczanie nowych lub zmienionych wizyt bieżącego i poprzedniego miesiąca;
+- licznik zapytań MyDR w bieżącym miesiącu z lokalnymi progami chroniącymi bezpłatny limit API;
 - oznaczenie `NOWA` i zielone podświetlenie całego wiersza widoczne tylko w dniu, w którym faktura pojawiła się w aplikacji (czas polski); znika też po otwarciu faktury;
 - pobieranie pełnego XML dopiero po otwarciu faktury, z tempem zgodnym z limitem API i automatycznym odświeżeniem podglądu po pobraniu;
 - wielostronicowy podgląd dokumentu w proporcjach A4 z danymi stron, tabelą pozycji, płatnością i podsumowaniem;
@@ -100,7 +101,8 @@ Test obejmuje:
 - miesięczne sumowanie kwot brutto i rozdzielanie różnych walut;
 - protokół OAuth MyDR, dokładny zestaw pól formularza, produkcyjny host, Bearer token i rotację Refresh Tokena;
 - dokładne liczniki żądań MyDR, pojedyncze ponowienie po 401, brak ponowienia po 429, zachowanie `Retry-After` i minimalny odstęp między wywołaniami;
-- paginację prywatnych wizyt MyDR bez używania hosta z pola `next`;
+- paginację prywatnych wizyt MyDR bez używania hosta z pola `next`, stronę 500 wyników z bezpiecznym powrotem do 100;
+- politykę cache wizyt MyDR (archiwalne, przejścia stanów), licznik zapytań z przejściem miesiąca, plan uzupełniania brakujących miesięcy, zachowanie archiwum poza oknem synchronizacji oraz ponowne użycie Access Tokena z pamięci;
 - deserializację osoby realizującej wizytę, agregację po jej stabilnym ID, rozdzielenie identycznych nazwisk, obsługę zmian nazwy, sald zerowych, korekt ujemnych i brakujących nazw;
 - migrację starszego stanu MyDR oraz głębokie kopiowanie miesięcznej listy obrotów personelu;
 - klasyfikację wykonanych wizyt, bezpieczne parsowanie tekstowych i liczbowych wartości usług oraz dzienny harmonogram czasu polskiego;
@@ -152,6 +154,7 @@ Jest to samodzielny plik `win-x64`, zawierający runtime .NET. Aplikacja tworzy 
 - `metadata-rate.dat` — mały, chroniony DPAPI licznik godzinowego limitu zapytań o listę faktur;
 - `mydr-credentials.dat` — Client ID, Client Secret i Refresh Token chronione DPAPI;
 - `mydr-state.dat` — chronione miesięczne podsumowania, zagregowane nazwy personelu z obrotem oraz minimalny cache wizyt; bez nazw pacjentów i usług;
+- `mydr-usage.json` — niesekretny licznik zapytań wysłanych do MyDR w bieżącym miesiącu kalendarzowym (czas polski);
 - `app.log` oraz `app.previous.log` — rotowany dziennik diagnostyczny aplikacji (maksymalnie około 2 MB łącznie).
 
 Przy kolejnych zapisach aplikacja zachowuje poprzednią poprawną wersję każdego pliku jako `.bak`. Kopia jest używana automatycznie, gdy podstawowy plik jest uszkodzony lub niekompletny.
@@ -183,25 +186,39 @@ Przy wolumenie wymagającym ponad 18 stron metadanych w jednej godzinie aplikacj
 
 - po uruchomieniu aplikacja sprawdza, czy w bieżącym dniu czasu polskiego wykonano już próbę; jeżeli tak, czeka do następnego dnia do godziny 00:05;
 - ręczne `Odśwież teraz` w ustawieniach omija ograniczenie jednej próby dziennie;
-- pobierane są cztery widoczne miesiące: bieżący i trzy poprzednie; lista wizyt używa jednego wspólnego zakresu dat zamiast czterech osobnych zapytań;
+- dzienna i ręczna synchronizacja przeliczają dwa miesiące: bieżący i poprzedni, jednym wspólnym zakresem dat; starsze miesiące są zamrożone w lokalnym archiwum podsumowań i nie są kasowane ani zerowane;
+- automatyczna synchronizacja listuje wizyty do wczoraj (czas polski) i ponawia niespójną listę najwyżej raz; ręczne operacje listują do dziś, z trzema próbami;
+- lista wizyt jest pobierana stronami po 500 wyników; jeśli MyDR odrzuci taki rozmiar (400/404 na pierwszej stronie, strona większa niż zamówiona, liczba stron sprzeczna z `count`), aplikacja do końca dnia wraca do stron po 100 i zapisuje to w dzienniku; zmiana listy w trakcie stronicowania (404 na dalszej stronie, brakująca wizyta) powoduje tylko ponowienie listy w tym samym rozmiarze;
 - źródłem są wizyty prywatne w stanach `Do rozliczenia`, `Oczekuje na płatność`, `Zakończona`, `Zamknięta` lub `Archiwalna`;
 - miesiąc jest wyznaczany z pola `Visit.date`, a kwota jako suma pola `value` usług zwróconych przez `GET /visits/{id}/services/`;
 - obrót według osoby jest grupowany po stabilnym polu `Visit.doctor`; wyświetlana nazwa pochodzi z `doctor_name` i `doctor_surname`, a brak nazwy nie powoduje utraty kwoty;
 - pole `value` jest przyjmowane zarówno jako liczba JSON, jak i tekst dziesiętny, ponieważ rzeczywista odpowiedź MyDR może różnić się typem od publicznego schematu;
 - aplikacja nie zapisuje danych pacjentów ani nazw usług; nazwa personelu jest zapisywana tylko raz w zagregowanym podsumowaniu miesiąca, a cache wizyt nadal zawiera wyłącznie identyfikator wizyty, datę, stan, znacznik modyfikacji, liczbę usług i sumę;
 - pierwszy start po aktualizacji ze starszej wersji zachowuje dotychczasowe sumy i jednorazowo planuje świeże pobranie, ponieważ wcześniejszy cache nie zawierał danych personelu;
-- automatyczna synchronizacja pobiera szczegóły usług tylko dla nowej wizyty, zmienionego `latest_modification`, zmienionej daty/stanu albo braku bezpiecznego znacznika modyfikacji;
-- ręczne `Odśwież teraz` celowo omija cache i przelicza wszystkie wykonane wizyty w czterech widocznych miesiącach; jest to kontrolna, droższa operacja używana wtedy, gdy zmiana usługi mogła nie zmienić znacznika wizyty;
+- synchronizacja pobiera szczegóły usług tylko dla nowej wizyty, zmienionego `latest_modification`, zmienionej daty/stanu albo braku bezpiecznego znacznika modyfikacji;
+- usługi wizyty zapisanej w cache jako `Archiwalna` nie są pobierane ponownie (według dokumentacji MyDR takiej wizyty nie można modyfikować);
+- przejście rozliczonej wizyty (`Zakończona`/`Zamknięta`) do stanu `Zamknięta` lub `Archiwalna` nie kosztuje zapytania, jeśli wizyta pochodzi z miesiąca wcześniejszego niż bieżący; wyjście ze stanów `Do rozliczenia`/`Oczekuje na płatność` (moment korekt usług i cen) oraz każda zmiana w bieżącym miesiącu oznaczają ponowne pobranie usług;
+- ręczne `Odśwież teraz` jest przyrostowe i korzysta z cache tak jak synchronizacja dzienna;
+- osobna, potwierdzana akcja `Przelicz bieżący miesiąc od nowa` pobiera ponownie usługi wszystkich wykonanych wizyt bieżącego miesiąca (poza archiwalnymi); przed startem pokazuje szacowany koszt i nigdy nie uruchamia się automatycznie;
+- Access Token (ważny 10 godzin) jest przechowywany wyłącznie w pamięci i używany ponownie przez kolejne operacje; wymiana Refresh Tokena następuje dopiero, gdy token wygasa (z 10-minutowym marginesem) albo MyDR odpowie 401;
 - kolejne żądania danych MyDR są rozłożone w czasie (maksymalnie około 2/s), a postęp cache jest zapisywany co 25 nowych odczytów usług, aby błąd sieci lub 429 nie wymuszał powtarzania całej ukończonej części;
 - po HTTP 429 aplikacja zapisuje `Retry-After` i blokuje również ręczne ponowienie do końca wskazanej przerwy;
 - niepełna odpowiedź lub niepoprawna kwota przerywa nową migawkę, dzięki czemu ostatni poprawny wynik nie zostaje zastąpiony zaniżoną sumą;
 - po nieudanej automatycznej próbie z chwilowej przyczyny aplikacja ponawia ją jeszcze tego samego dnia; w pozostałych przypadkach kolejna odbędzie się następnego dnia, a wcześniej można użyć ręcznego odświeżenia;
 - po wybudzeniu komputera ze snu terminy synchronizacji KSeF i MyDR są wyznaczane od nowa;
-- zakładka `Raporty` może jednorazowo uzupełnić historię MyDR do 12 miesięcy; starsze miesiące są przechowywane w lokalnym archiwum podsumowań i nie są kasowane przy zmianie tokena.
+- zakładka `Raporty` może jednorazowo uzupełnić historię MyDR do 6 miesięcy (bieżący i 5 poprzednich); listowane są tylko brakujące lub niepełne miesiące, a gdy niczego nie brakuje, przycisk jest ukryty i nie jest wysyłane żadne zapytanie; archiwum podsumowań nie jest kasowane przy zmianie tokena;
+- niepełny jest miesiąc, którego podsumowanie policzono ostatni raz przed jego końcem (np. aplikacja nie działała przez cały kolejny miesiąc, więc miesiąc wyszedł z okna synchronizacji przed domknięciem); uzupełnienie korzysta z cache wizyt, więc kosztuje głównie strony listy;
+- status `Ostatnia próba`/`Ostatni sukces`/`Ostatni błąd` opisuje synchronizację bieżącego i poprzedniego miesiąca; uzupełnianie historii i przeliczenie bieżącego miesiąca go nie nadpisują (kasują najwyżej własny błąd).
 
-Publiczny Swagger MyDR nie udostępnia jednego raportu „wykonana procedura — kwota brutto”. Endpoint ICD-9 procedur nie zawiera ceny, a pole `value` usługi przypiętej do wizyty nie jest w schemacie opisane wprost jako brutto. Cache wykorzystuje opisane przez MyDR pole `Visit.latest_modification` („data ostatniej modyfikacji danych wizyty”); wizyta bez tego pola jest zawsze pobierana ponownie. Dokumentacja nie gwarantuje wprost, że zmiana przypiętej usługi zawsze zmienia ten znacznik, dlatego ręczne odświeżenie wykonuje pełne przeliczenie. Aplikacja traktuje `value` jako końcową wartość brutto usługi — zgodnie z celem tego monitora — ale przed użyciem wyniku do rozliczeń księgowych należy porównać go z raportem kontrolnym MyDR i potwierdzić z dostawcą znaczenie pola oraz listę stanów.
+Publiczny Swagger MyDR nie udostępnia jednego raportu „wykonana procedura — kwota brutto”. Endpoint ICD-9 procedur nie zawiera ceny, a pole `value` usługi przypiętej do wizyty nie jest w schemacie opisane wprost jako brutto. Cache wykorzystuje opisane przez MyDR pole `Visit.latest_modification` („data ostatniej modyfikacji danych wizyty”); wizyta bez tego pola jest zawsze pobierana ponownie. Dokumentacja nie gwarantuje wprost, że zmiana przypiętej usługi zawsze zmienia ten znacznik, dlatego w ustawieniach dostępne jest kontrolne `Przelicz bieżący miesiąc od nowa`. Korekty starszych miesięcy, wprowadzone po ich wyjściu z okna synchronizacji, nie są pobierane automatycznie. Aplikacja traktuje `value` jako końcową wartość brutto usługi — zgodnie z celem tego monitora — ale przed użyciem wyniku do rozliczeń księgowych należy porównać go z raportem kontrolnym MyDR i potwierdzić z dostawcą znaczenie pola oraz listę stanów.
 
-Publiczny cennik API MyDR wskazuje limit bezpłatnego użycia poniżej 5000 zapytań miesięcznie. Zwykła synchronizacja dzienna korzysta więc z cache i pobiera ponownie tylko nowe lub zmienione wizyty. Ręczne pełne przeliczenie jest oznaczone w interfejsie jako kosztowniejsze i powinno służyć do kontroli, a nie do częstego odświeżania.
+Publiczny cennik API MyDR wskazuje limit bezpłatnego użycia poniżej 5000 zapytań miesięcznie (pula odnawiana na początku miesiąca; HTTP 429 możliwe w każdym pakiecie). Aplikacja liczy każde wysłane żądanie — logowanie, każdą stronę listy, każde zapytanie o usługi, powtórzenie po 401 i ponowienia — w pliku `mydr-usage.json`, osobno dla każdego miesiąca kalendarzowego (czas polski). Stan licznika (`Zapytania MyDR w tym miesiącu: X / 5000`) widać w ustawieniach MyDR i w oknie uzupełniania historii. Licznik obejmuje tylko tę aplikację, nie inne integracje korzystające z tych samych danych dostępowych. Lokalne progi:
+
+- automatyczna synchronizacja nie startuje, gdy licznik osiągnął 4500, i zatrzymuje się na tym progu, zachowując już przeliczone wizyty; wznowi się w kolejnym miesiącu;
+- ręczne odświeżenie, uzupełnianie historii i przeliczenie bieżącego miesiąca odmawiają wykonania, gdy szacunek (przed startem i ponownie, dokładnie, po pobraniu listy wizyt) przekroczyłby 4800, a w trakcie zatrzymują się na tym progu;
+- jeśli plik licznika istnieje, ale nie da się go odczytać (np. blokada antywirusa), aplikacja nie zaczyna od zera i nie wysyła zapytań do MyDR, dopóki odczyt się nie powiedzie; brak pliku albo uszkodzona treść bez poprawnej kopii `.bak` oznacza start od zera.
+
+Przy ok. 550 prywatnych wizytach miesięcznie typowe zużycie to ok. 900–1 300 zapytań miesięcznie (codzienna synchronizacja i kilka ręcznych odświeżeń); jednorazowe uzupełnienie brakujących miesięcy historii kosztuje ok. 1 zapytanie na wykonaną wizytę tych miesięcy.
 
 ## Automatyczne aktualizacje
 
