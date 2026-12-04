@@ -216,7 +216,9 @@ Publiczny cennik API MyDR wskazuje limit bezpłatnego użycia poniżej 5000 zapy
 
 - automatyczna synchronizacja nie startuje, gdy licznik osiągnął 4500, i zatrzymuje się na tym progu, zachowując już przeliczone wizyty; wznowi się w kolejnym miesiącu;
 - ręczne odświeżenie, uzupełnianie historii i przeliczenie bieżącego miesiąca odmawiają wykonania, gdy szacunek (przed startem i ponownie, dokładnie, po pobraniu listy wizyt) przekroczyłby 4800, a w trakcie zatrzymują się na tym progu;
-- jeśli plik licznika istnieje, ale nie da się go odczytać (np. blokada antywirusa), aplikacja nie zaczyna od zera i nie wysyła zapytań do MyDR, dopóki odczyt się nie powiedzie; brak pliku albo uszkodzona treść bez poprawnej kopii `.bak` oznacza start od zera.
+- jeśli plik licznika istnieje, ale nie da się go odczytać (np. blokada antywirusa), aplikacja nie zaczyna od zera i nie wysyła zapytań do MyDR, dopóki odczyt się nie powiedzie; brak pliku albo uszkodzona treść bez poprawnej kopii `.bak` oznacza start od zera;
+- jeśli licznika nie da się zapisać (np. plik tylko do odczytu), aplikacja nie wysyła zapytań do MyDR, dopóki zapis się nie powiedzie — inaczej po ponownym uruchomieniu licznik byłby zaniżony;
+- szacunek kosztu uzupełniania historii i przeliczenia bieżącego miesiąca opiera się na średniej z pełnych miesięcy archiwum (bez bieżącego i niepełnych); gdy po pobraniu listy wizyt dokładny koszt jest wyraźnie wyższy od potwierdzonego, aplikacja pyta ponownie przed pobraniem usług.
 
 Przy ok. 550 prywatnych wizytach miesięcznie typowe zużycie to ok. 900–1 300 zapytań miesięcznie (codzienna synchronizacja i kilka ręcznych odświeżeń); jednorazowe uzupełnienie brakujących miesięcy historii kosztuje ok. 1 zapytanie na wykonaną wizytę tych miesięcy.
 

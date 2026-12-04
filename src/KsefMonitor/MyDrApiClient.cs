@@ -168,7 +168,10 @@ internal sealed class MyDrApiClient : IDisposable
     // stronie, brakujące wizyty) to IsListingInconsistent — ponawiamy wtedy
     // listę w tym samym rozmiarze, zamiast na stałe pięciokrotnie zwiększać
     // liczbę stron (i zapytań z miesięcznego limitu).
+    // Błąd logowania (o/token/) przy leniwej wymianie tokena na 1. stronie to
+    // nie odrzucenie rozmiaru strony: ponowienie wysłałoby ten sam Refresh Token.
     private static bool IsPageSizeRejection(MyDrApiException exception) =>
+        !exception.IsOAuthFailure &&
         !exception.IsListingInconsistent &&
         (exception.IsPaginationMismatch ||
          exception.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound);
@@ -555,7 +558,8 @@ internal sealed class MyDrApiClient : IDisposable
             : $"MyDR zwrócił błąd HTTP {(int)statusCode}.";
         throw new MyDrApiException(message, statusCode, oauthErrorCode, retryAfter)
         {
-            IsTransient = statusCode is HttpStatusCode.RequestTimeout || (int)statusCode >= 500
+            IsTransient = statusCode is HttpStatusCode.RequestTimeout || (int)statusCode >= 500,
+            IsOAuthFailure = isOAuthRequest
         };
     }
 
@@ -727,4 +731,7 @@ internal sealed class MyDrApiException : Exception
     // Numeracja stron lub liczba wyników nie zgadza się z zamówionym rozmiarem
     // strony (np. serwer przyciął page_size inaczej, niż opisał to w last_page).
     public bool IsPaginationMismatch { get; init; }
+
+    // Odpowiedź błędu z wymiany tokena (o/token/), a nie z API wizyt.
+    public bool IsOAuthFailure { get; init; }
 }

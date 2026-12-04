@@ -141,6 +141,25 @@ internal static class MyDrMonthArchive
         foreach (var (key, summary) in computed) result[key] = summary.Snapshot();
         return result;
     }
+
+    // Automatyczna synchronizacja listuje tylko do wczoraj. Jeśli dziś ręczna
+    // operacja (przeliczenie miesiąca, uzupełnienie historii) policzyła już
+    // bieżący miesiąc łącznie z dzisiejszymi wizytami, ponowienie automatycznej
+    // próby nie może zastąpić tej kwoty niższą, bez dzisiejszych wizyt.
+    public static void KeepCurrentMonthComputedToday(
+        IReadOnlyDictionary<string, MyDrMonthSummary> previous,
+        IDictionary<string, MyDrMonthSummary> computed,
+        DateOnly today,
+        TimeZoneInfo? timeZone = null)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(computed);
+        var currentKey = MyDrMonthKey.Create(today.Year, today.Month);
+        if (computed.ContainsKey(currentKey) &&
+            previous.TryGetValue(currentKey, out var stored) && stored is not null &&
+            MyDrDailySchedule.GetWarsawDate(stored.UpdatedAtUtc, timeZone) == today)
+            computed.Remove(currentKey);
+    }
 }
 
 internal static class MyDrVisitCacheMerge

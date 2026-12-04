@@ -31,6 +31,44 @@ internal static class MyDrBudgetSmokeTests
         await TestListingRaceKeepsPageSizeAsync(require);
         await TestAccessTokenReuseAsync(require);
         await TestBudgetHookStopsBeforeSendingAsync(require);
+        await TestOAuthRejectionKeepsPageSizeAsync(require);
+    }
+
+    // Leniwe logowanie odbywa się przy 1. stronie listy. Odrzucony Refresh
+    // Token (HTTP 400 invalid_grant) to nie odrzucenie rozmiaru strony: bez
+    // drugiej wymiany tego samego tokena i bez przejścia na stronę 100.
+    private static async Task TestOAuthRejectionKeepsPageSizeAsync(Action<bool, string> require)
+    {
+        var tokenRequests = 0;
+        var listRequests = 0;
+        using var handler = new DelegateHandler((message, _) =>
+        {
+            var path = message.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.EndsWith("/o/token/", StringComparison.Ordinal))
+            {
+                tokenRequests++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("""{"error":"invalid_grant"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            listRequests++;
+            return Task.FromResult(Json("""{"current_page":1,"last_page":1,"count":0,"next":null,"results":[]}"""));
+        });
+        var credentials = new MyDrCredentials { ClientId = "client", ClientSecret = "secret", RefreshToken = "refresh" };
+        using var client = new MyDrApiClient(credentials, handler, minimumRequestInterval: TimeSpan.Zero) { ListingRetryDelay = TimeSpan.Zero };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            _ = await client.GetPrivateVisitsAsync(new DateOnly(2026, 11, 1), new DateOnly(2026, 11, 30), timeout.Token, maximumListingAttempts: 2);
+            require(false, "Odrzucone logowanie MyDR nie zgłosiło błędu.");
+        }
+        catch (MyDrApiException exception)
+        {
+            require(exception.IsOAuthFailure && tokenRequests == 1 && listRequests == 0 &&
+                    client.ListingPageSize == MyDrApiClient.PreferredPageSize,
+                "Błąd logowania MyDR (HTTP 400) został uznany za odrzucenie rozmiaru strony i ponowiony.");
+        }
     }
 
     private static void TestCachePolicy(Action<bool, string> require)
@@ -288,9 +326,80 @@ internal static class MyDrBudgetSmokeTests
                 MyDrRequestEstimator.ListingPages(1100, 500) == 3 &&
                 MyDrRequestEstimator.ListingPages(1100, 100) == 14,
             "Szacunek liczby stron listy wizyt MyDR jest niepoprawny.");
-        require(MyDrRequestEstimator.AverageVisitsPerMonth([]) == MyDrRequestEstimator.FallbackVisitsPerMonth &&
-                MyDrRequestEstimator.AverageVisitsPerMonth([new MyDrMonthSummary { VisitCount = 500 }, new MyDrMonthSummary { VisitCount = 601 }, new MyDrMonthSummary()]) == 551,
+        var today = new DateOnly(2026, 12, 2);
+        MyDrMonthSummary Summary(int year, int month, int visits, string updatedAtUtc) => new()
+        {
+            Year = year,
+            Month = month,
+            VisitCount = visits,
+            UpdatedAtUtc = DateTimeOffset.Parse(updatedAtUtc, System.Globalization.CultureInfo.InvariantCulture)
+        };
+        require(MyDrRequestEstimator.AverageVisitsPerMonth([], today) == MyDrRequestEstimator.FallbackVisitsPerMonth &&
+                MyDrRequestEstimator.AverageVisitsPerMonth(
+                [
+                    Summary(2026, 10, 500, "2026-11-10T12:00:00Z"),
+                    Summary(2026, 11, 601, "2026-12-01T12:00:00Z"),
+                    new MyDrMonthSummary()
+                ], today) == 551,
             "Średnia liczba wizyt MyDR do szacunku kosztu jest niepoprawna.");
+        // Bieżący miesiąc (2. dnia ok. 20 wizyt) i miesiąc policzony przed
+        // swoim końcem nie mogą zaniżać średniej, a z nią kosztu historii.
+        require(MyDrRequestEstimator.AverageVisitsPerMonth(
+                [
+                    Summary(2026, 12, 20, "2026-12-02T08:00:00Z"),
+                    Summary(2026, 11, 550, "2026-12-01T08:00:00Z"),
+                    Summary(2026, 9, 100, "2026-09-20T12:00:00Z")
+                ], today) == 550,
+            "Średnia wizyt MyDR uwzględnia bieżący albo niepełny miesiąc i zaniża koszt historii.");
+        require(MyDrRequestEstimator.AverageVisitsPerMonth([Summary(2026, 12, 20, "2026-12-02T08:00:00Z")], today) ==
+                MyDrRequestEstimator.FallbackVisitsPerMonth,
+            "Bez pełnych miesięcy szacunek MyDR nie używa wartości zastępczej.");
+
+        // Pełne przeliczenie bez cache i podsumowania (nowe konto, odtworzona
+        // historia): średnia proporcjonalnie do minionych dni, a nie ok. 0.
+        var current = new DateOnly(2026, 12, 1);
+        var midMonth = new DateOnly(2026, 12, 15);
+        require(MyDrRequestEstimator.ExpectedVisits(current, midMonth, 620) == 300 &&
+                MyDrRequestEstimator.ExpectedVisits(new DateOnly(2026, 10, 1), midMonth, 620) == 620,
+            "Oczekiwana liczba wizyt bieżącego miesiąca MyDR nie jest proporcjonalna do minionych dni.");
+        require(MyDrRequestEstimator.ServiceRequestsForMonth(current, midMonth, 620, 0, 0, 0, forceRefresh: true) == 300 &&
+                MyDrRequestEstimator.ServiceRequestsForMonth(current, midMonth, 620, 280, 30, 290, forceRefresh: true) == 260 &&
+                MyDrRequestEstimator.ServiceRequestsForMonth(new DateOnly(2026, 8, 1), midMonth, 620, 100, 0, 0, forceRefresh: false) == 520,
+            "Szacunek zapytań o usługi MyDR dla miesiąca bez danych jest zaniżony.");
+        require(MyDrRequestEstimator.ExceedsConfirmedEstimate(1150, 2200) &&
+                !MyDrRequestEstimator.ExceedsConfirmedEstimate(1150, 1500) &&
+                !MyDrRequestEstimator.ExceedsConfirmedEstimate(10, 40) &&
+                MyDrRequestEstimator.ExceedsConfirmedEstimate(3, 300),
+            "Dokładny koszt MyDR wyraźnie wyższy od potwierdzonego nie wymaga ponownej zgody.");
+
+        // Nieudany zapis licznika blokuje operacje tak jak nieczytelny plik.
+        var unsaved = new MyDrRequestEstimate([current], 10, 4800) { UsageProblem = MyDrUsageProblem.NotSaved };
+        require(!unsaved.WithinManualLimit &&
+                unsaved.UsageLine == MyDrRequestBudget.UsageNotSavedText &&
+                unsaved.RefusalMessage == MyDrRequestBudget.UsageNotSavedMessage &&
+                MyDrRequestBudget.UsageProblemMessage(MyDrUsageProblem.None) is null &&
+                MyDrRequestBudget.UsageProblemMessage(MyDrUsageProblem.Unreadable) == MyDrRequestBudget.UsageUnreadableMessage,
+            "Niezapisany licznik zapytań MyDR nie wstrzymuje ręcznych operacji.");
+
+        // Ponowienie automatycznej próby (lista do wczoraj) nie zastępuje
+        // kwoty bieżącego miesiąca policzonej dziś ręcznie łącznie z dzisiejszymi wizytami.
+        var previous = new Dictionary<string, MyDrMonthSummary>
+        {
+            ["2026-12"] = Summary(2026, 12, 40, "2026-12-15T07:05:00Z"),
+            ["2026-11"] = Summary(2026, 11, 550, "2026-12-14T07:00:00Z")
+        };
+        var computed = new Dictionary<string, MyDrMonthSummary>
+        {
+            ["2026-12"] = Summary(2026, 12, 35, "2026-12-15T07:15:00Z"),
+            ["2026-11"] = Summary(2026, 11, 551, "2026-12-15T07:15:00Z")
+        };
+        MyDrMonthArchive.KeepCurrentMonthComputedToday(previous, computed, midMonth);
+        require(!computed.ContainsKey("2026-12") && computed.ContainsKey("2026-11"),
+            "Automatyczne ponowienie zastępuje dzisiejszą kwotę bieżącego miesiąca MyDR niższą.");
+        var yesterdays = new Dictionary<string, MyDrMonthSummary> { ["2026-12"] = Summary(2026, 12, 30, "2026-12-14T07:05:00Z") };
+        var fresh = new Dictionary<string, MyDrMonthSummary> { ["2026-12"] = Summary(2026, 12, 35, "2026-12-15T07:15:00Z") };
+        MyDrMonthArchive.KeepCurrentMonthComputedToday(yesterdays, fresh, midMonth);
+        require(fresh.ContainsKey("2026-12"), "Codzienna synchronizacja MyDR nie aktualizuje wczorajszej kwoty bieżącego miesiąca.");
     }
 
     private static async Task TestPageSizeAndRequestHookAsync(Action<bool, string> require)

@@ -1032,11 +1032,34 @@ internal sealed class SettingsWindow : Window
         if (answer != MessageBoxResult.Yes) return false;
 
         await RunMyDrManualOperationAsync(
-            _myDr.RecomputeCurrentMonthAsync,
+            token => _myDr.RecomputeCurrentMonthAsync(token, ConfirmHigherMyDrCost),
             "Przeliczanie bieżącego miesiąca MyDR…",
             "Bieżący miesiąc MyDR został przeliczony od nowa.",
             alreadySavedChanged: settingsChanged).ConfigureAwait(true);
         return true;
+    }
+
+    // Wywoływane z wątku synchronizacji, gdy po liście wizyt koszt wyraźnie
+    // przekracza potwierdzony szacunek. Pytanie pokazujemy w wątku okna.
+    private bool ConfirmHigherMyDrCost(int estimatedRequests, int exactRequests)
+    {
+        try
+        {
+            return Dispatcher.Invoke(() =>
+                !_isClosing &&
+                MessageBox.Show(
+                    this,
+                    MyDrRequestBudget.HigherCostQuestion(estimatedRequests, exactRequests, _myDr.GetRequestUsage()),
+                    "Przelicz bieżący miesiąc od nowa",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No) == MessageBoxResult.Yes);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or OperationCanceledException)
+        {
+            // Okno zamknięte albo aplikacja się zamyka: bez zgody nie kontynuujemy.
+            return false;
+        }
     }
 
     // alreadySavedChanged != null: ustawienia zapisano już przed potwierdzeniem
@@ -1165,10 +1188,12 @@ internal sealed class SettingsWindow : Window
             _myDrNextAttempt.Text = status.IsSynchronizing ? "Synchronizacja trwa…" : FormatMyDrDate(status.NextScheduledSyncUtc, "Nie zaplanowano");
             _myDrLastError.Text = string.IsNullOrWhiteSpace(status.LastError) ? "Brak" : SecretRedactor.Redact(status.LastError);
             _myDrLastError.Foreground = string.IsNullOrWhiteSpace(status.LastError) ? Brushes.DimGray : Brushes.Firebrick;
+            // Tylko odczyt z pamięci: ponowny odczyt/zapis pliku licznika
+            // usługa wykonuje w tle, aby timer nie blokował okna.
             var usage = _myDr.GetRequestUsage();
-            var usageUnreadable = _myDr.IsRequestUsageUnreadable;
-            _myDrRequestUsage.Text = usageUnreadable ? MyDrRequestBudget.UsageUnreadableText : MyDrRequestBudget.FormatUsage(usage);
-            _myDrRequestUsage.Foreground = usageUnreadable || usage >= MyDrRequestBudget.AutomaticLimit ? Brushes.Firebrick : Brushes.DimGray;
+            var usageProblemText = MyDrRequestBudget.UsageProblemText(_myDr.RequestUsageProblem);
+            _myDrRequestUsage.Text = usageProblemText ?? MyDrRequestBudget.FormatUsage(usage);
+            _myDrRequestUsage.Foreground = usageProblemText is not null || usage >= MyDrRequestBudget.AutomaticLimit ? Brushes.Firebrick : Brushes.DimGray;
             var busy = status.IsSynchronizing || _myDrCancellation is not null;
             SetMyDrBusy(busy);
             _myDrDeleteButton.IsEnabled = !busy && status.IsConfigured;

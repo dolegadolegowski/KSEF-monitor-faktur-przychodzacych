@@ -26,6 +26,14 @@ internal static class MyDrRequestBudget
         FormattableString.Invariant(
             $"Operacja wymagałaby ok. {estimatedRequests} zapytań do MyDR, a w tym miesiącu aplikacja wysłała już {currentUsage} z {MonthlyQuota}. Aby nie przekroczyć bezpłatnego limitu, ręczne operacje są blokowane powyżej {ManualLimit} zapytań. Spróbuj w przyszłym miesiącu.");
 
+    public static string HigherCostDeclinedMessage(int exactRequests) =>
+        FormattableString.Invariant(
+            $"Przerwano przed pobraniem usług wizyt: operacja wymagałaby ok. {exactRequests} zapytań do MyDR, więcej niż szacowano. Ostatnie kwoty pozostają bez zmian.");
+
+    public static string HigherCostQuestion(int estimatedRequests, int exactRequests, int currentUsage) =>
+        FormattableString.Invariant(
+            $"Po pobraniu listy wizyt dokładny koszt operacji to ok. {exactRequests} zapytań do MyDR (łącznie z już wysłanymi), a szacowano ok. {estimatedRequests}.\n{FormatUsage(currentUsage)}\nBezpłatny pakiet MyDR to mniej niż {MonthlyQuota} zapytań miesięcznie.\n\nKontynuować?");
+
     public static string AutomaticStopMessage(int currentUsage) =>
         FormattableString.Invariant(
             $"Wstrzymano automatyczne pobieranie MyDR: w tym miesiącu wysłano już {currentUsage} z {MonthlyQuota} zapytań (próg {AutomaticLimit}). Ostatnie kwoty pozostają bez zmian; pobieranie wznowi się w przyszłym miesiącu.");
@@ -34,6 +42,25 @@ internal static class MyDrRequestBudget
         "Nie udało się odczytać licznika zapytań MyDR (mydr-usage.json). Aby nie przekroczyć bezpłatnego limitu, zapytania do MyDR są wstrzymane do czasu poprawnego odczytu pliku. Dane nie zostały usunięte; aplikacja ponowi odczyt automatycznie.";
 
     public const string UsageUnreadableText = "Licznik zapytań MyDR jest chwilowo nieczytelny — zapytania wstrzymane";
+
+    public const string UsageNotSavedMessage =
+        "Nie udało się zapisać licznika zapytań MyDR (mydr-usage.json), np. plik jest tylko do odczytu albo brakuje uprawnień do folderu danych. Aby po ponownym uruchomieniu licznik nie zaniżył liczby wysłanych zapytań, zapytania do MyDR są wstrzymane do czasu poprawnego zapisu. Aplikacja ponowi zapis automatycznie.";
+
+    public const string UsageNotSavedText = "Licznik zapytań MyDR nie został zapisany na dysku — zapytania wstrzymane";
+
+    public static string? UsageProblemMessage(MyDrUsageProblem problem) => problem switch
+    {
+        MyDrUsageProblem.Unreadable => UsageUnreadableMessage,
+        MyDrUsageProblem.NotSaved => UsageNotSavedMessage,
+        _ => null
+    };
+
+    public static string? UsageProblemText(MyDrUsageProblem problem) => problem switch
+    {
+        MyDrUsageProblem.Unreadable => UsageUnreadableText,
+        MyDrUsageProblem.NotSaved => UsageNotSavedText,
+        _ => null
+    };
 
     public static string MonthKeyFor(DateTimeOffset utcNow, TimeZoneInfo? timeZone = null)
     {
@@ -45,14 +72,24 @@ internal static class MyDrRequestBudget
 // Szacunek kosztu ręcznej operacji pokazywany przed jej potwierdzeniem.
 internal sealed record MyDrRequestEstimate(IReadOnlyList<DateOnly> Months, int EstimatedRequests, int CurrentUsage)
 {
-    // Plik licznika nieczytelny: operacja jest wstrzymana niezależnie od szacunku.
-    public bool UsageUnreadable { get; init; }
+    // Plik licznika nieczytelny albo niezapisany: operacja jest wstrzymana
+    // niezależnie od szacunku.
+    public MyDrUsageProblem UsageProblem { get; init; }
     public bool IsNeeded => Months.Count > 0;
-    public bool WithinManualLimit => !UsageUnreadable && !MyDrRequestBudget.WouldExceedManualLimit(CurrentUsage, EstimatedRequests);
-    public string UsageLine => UsageUnreadable ? MyDrRequestBudget.UsageUnreadableText : MyDrRequestBudget.FormatUsage(CurrentUsage);
-    public string RefusalMessage => UsageUnreadable
-        ? MyDrRequestBudget.UsageUnreadableMessage
-        : MyDrRequestBudget.ManualRefusalMessage(CurrentUsage, EstimatedRequests);
+    public bool WithinManualLimit => UsageProblem == MyDrUsageProblem.None && !MyDrRequestBudget.WouldExceedManualLimit(CurrentUsage, EstimatedRequests);
+    public string UsageLine => MyDrRequestBudget.UsageProblemText(UsageProblem) ?? MyDrRequestBudget.FormatUsage(CurrentUsage);
+    public string RefusalMessage => MyDrRequestBudget.UsageProblemMessage(UsageProblem)
+        ?? MyDrRequestBudget.ManualRefusalMessage(CurrentUsage, EstimatedRequests);
+}
+
+// Licznik zapytań, któremu nie można ufać — zapytania do MyDR są wstrzymane.
+internal enum MyDrUsageProblem
+{
+    None,
+    // Plik istnieje, ale nie dał się odczytać (zapis od zera skasowałby licznik).
+    Unreadable,
+    // Zapis się nie powiódł (po restarcie odczyt dałby zaniżoną wartość).
+    NotSaved
 }
 
 internal sealed class MyDrRequestBudgetException : Exception
@@ -171,7 +208,7 @@ internal static class MyDrHistoryPlanner
     // Takie podsumowanie (policzone przed końcem miesiąca) traktujemy jak
     // brakujące; uzupełnienie korzysta z cache wizyt, więc kosztuje głównie
     // strony listy.
-    private static bool IsComputedBeforeMonthEnded(MyDrMonthSummary summary, DateOnly month, TimeZoneInfo? timeZone)
+    internal static bool IsComputedBeforeMonthEnded(MyDrMonthSummary summary, DateOnly month, TimeZoneInfo? timeZone)
     {
         var lastDay = month.AddMonths(1).AddDays(-1);
         return MyDrDailySchedule.GetWarsawDate(summary.UpdatedAtUtc, timeZone) <= lastDay;
@@ -217,11 +254,68 @@ internal static class MyDrRequestEstimator
     // Lista obejmuje też wizyty niewykonane (anulowane, rezerwacje).
     private const double ListedToPerformedRatio = 1.25;
 
-    public static int AverageVisitsPerMonth(IEnumerable<MyDrMonthSummary> summaries)
+    // Średnia wyłącznie z pełnych miesięcy: bieżący miesiąc (np. 20 wizyt 2.
+    // dnia) i podsumowania policzone przed końcem miesiąca zaniżałyby średnią,
+    // a z nią koszt pokazywany do potwierdzenia — nawet o połowę.
+    public static int AverageVisitsPerMonth(IEnumerable<MyDrMonthSummary> summaries, DateOnly today, TimeZoneInfo? timeZone = null)
     {
         ArgumentNullException.ThrowIfNull(summaries);
-        var counts = summaries.Where(item => item is not null && item.VisitCount > 0).Select(item => item.VisitCount).ToList();
+        var currentMonth = new DateOnly(today.Year, today.Month, 1);
+        var counts = summaries
+            .Where(item => item is not null && item.VisitCount > 0 &&
+                           item.Year is >= 1 and <= 9999 && item.Month is >= 1 and <= 12)
+            .Select(item => (Summary: item, Month: new DateOnly(item.Year, item.Month, 1)))
+            .Where(item => item.Month < currentMonth &&
+                           !MyDrHistoryPlanner.IsComputedBeforeMonthEnded(item.Summary, item.Month, timeZone))
+            .Select(item => item.Summary.VisitCount)
+            .ToList();
         return counts.Count == 0 ? FallbackVisitsPerMonth : (int)Math.Ceiling(counts.Average());
+    }
+
+    // Oczekiwana liczba wykonanych wizyt miesiąca bez własnych danych; dla
+    // bieżącego miesiąca proporcjonalnie do dni, które już minęły.
+    public static int ExpectedVisits(DateOnly month, DateOnly today, int averageVisits)
+    {
+        var average = Math.Max(0, averageVisits);
+        if (month.Year != today.Year || month.Month != today.Month) return average;
+        var days = DateTime.DaysInMonth(today.Year, today.Month);
+        return (int)Math.Ceiling(average * (double)today.Day / days);
+    }
+
+    // Zapytania o usługi dla jednego miesiąca planu o przewidywalnym koszcie
+    // (uzupełnianie historii, pełne przeliczenie bieżącego miesiąca).
+    public static int ServiceRequestsForMonth(
+        DateOnly month,
+        DateOnly today,
+        int averageVisits,
+        int cachedVisits,
+        int archivedVisits,
+        int summaryVisitCount,
+        bool forceRefresh)
+    {
+        var expected = ExpectedVisits(month, today, averageVisits);
+        if (!forceRefresh)
+        {
+            // Brakujący miesiąc: ok. jedno zapytanie na wykonaną wizytę,
+            // pomniejszone o wizyty zachowane w cache z przerwanej próby.
+            return Math.Max(0, expected - Math.Max(0, cachedVisits));
+        }
+
+        // Pełne przeliczenie: każda znana wizyta miesiąca poza archiwalnymi.
+        // Bez cache i podsumowania (nowe konto, odtworzona historia, zerowe
+        // podsumowanie 1. dnia) — średnia: inaczej potwierdzony koszt wynosiłby
+        // ok. 3 zapytania, a faktyczny setki.
+        var known = Math.Max(Math.Max(0, cachedVisits), Math.Max(0, summaryVisitCount));
+        if (known == 0) known = expected;
+        return Math.Max(0, known - Math.Max(0, archivedVisits));
+    }
+
+    // Dokładny koszt (znany po liście wizyt) wyraźnie przekracza szacunek
+    // potwierdzony w dialogu: o połowę i co najmniej o 50 zapytań.
+    public static bool ExceedsConfirmedEstimate(int confirmedEstimate, int exactRequests)
+    {
+        var confirmed = Math.Max(0, confirmedEstimate);
+        return exactRequests - confirmed >= 50 && exactRequests > confirmed * 1.5;
     }
 
     public static int ListingPages(int performedVisits, int pageSize)

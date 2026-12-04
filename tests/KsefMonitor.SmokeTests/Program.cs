@@ -107,6 +107,7 @@ CompatibilitySmokeTests.Run(Require);
 await CompatibilitySmokeTests.RunAsync(Require);
 MyDrBudgetSmokeTests.Run(Require);
 await MyDrBudgetSmokeTests.RunAsync(Require);
+SellerKeywordSmokeTests.Run(Require);
 
 Console.WriteLine("KSeFMonitor smoke tests: OK");
 return 0;

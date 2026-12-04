@@ -65,21 +65,29 @@ internal sealed class SellerClassifier
         "PRAKTYKA PSYCHOLOGICZN*", "GABINET PSYCHOLOGICZN*", "INDYWIDUALNA PRAKTYKA*", "SPECJALISTYCZNA PRAKTYKA*"
     ];
 
+    // Sam rdzeń „DEZYNFEKC*” wysyłałby firmy sprzątające i DDD („Usługi
+    // Sprzątające i Dezynfekcyjne”) do materiałów, bo ta lista jest sprawdzana
+    // przed usługami — tu tylko środki i preparaty.
     private static readonly string[] MedicalKeywords =
     [
         "FARMAC*", "APTEK*", "HURTOWNIA MEDYCZN*", "*MEDICAL*", "*PHARMA*", "LABORATORI*", "DIAGNOSTYK*", "SPRZET MEDYCZN*",
         "MATERIALY MEDYCZN*", "ARTYKULY MEDYCZN*", "WYROBY MEDYCZN*", "ZAOPATRZENIE MEDYCZN*", "MATERIALY STOMATOLOGICZN*",
-        "MATERIALY OPATRUNKOW*", "OPATRUNK*", "SRODKI DEZYNFEKC*", "DEZYNFEKC*"
+        "MATERIALY OPATRUNKOW*", "OPATRUNK*", "SRODKI DEZYNFEKC*", "PREPARATY DEZYNFEKC*"
     ];
 
     // Usługi obce typowe dla przychodni. Bez ogólnych słów w rodzaju „OCHRONA”
     // czy „CENTRUM”, które często występują w nazwach podmiotów leczniczych.
+    // Frazy wielowyrazowe nie obsługują „*” w środku, więc nazwy firm w
+    // dopełniaczu („Ośrodek Medycyny Pracy”, „Firma Utrzymania Czystości”)
+    // wymieniamy jawnie.
     private static readonly string[] ServicesKeywords =
     [
         "BIURO RACHUNKOW*", "RACHUNKOW*", "KSIEGOW*", "BIURO KSIEGOW*", "DORADZTWO PODATKOW*", "DORADCA PODATKOW*",
-        "KANCELARI*", "RADCA PRAWN*", "ADWOKA*", "SPRZATA*", "UTRZYMANIE CZYSTOSCI", "PRALNI*", "UTYLIZAC*", "ODPADOW*",
-        "ODPADY", "STERYLIZAC*", "INFORMATYCZN*", "OPROGRAMOWANI*", "SOFTWARE", "HOSTING*", "SERWIS*", "MARKETING*",
-        "REKLAM*", "KURIER*", "POCZTA POLSKA", "INPOST", "DHL", "DPD", "SZKOLENI*", "BHP", "MEDYCYNA PRACY", "TLUMACZ*"
+        "KANCELARI*", "RADCA PRAWN*", "ADWOKA*", "SPRZATA*", "UTRZYMANIE CZYSTOSCI", "UTRZYMANIA CZYSTOSCI",
+        "UTRZYMANIU CZYSTOSCI", "PRALNI*", "UTYLIZAC*", "ODPADOW*", "ODPADY", "STERYLIZAC*", "DEZYNFEKC*", "DEZYNSEKC*",
+        "DERATYZAC*", "INFORMATYCZN*", "OPROGRAMOWANI*", "SOFTWARE", "HOSTING*", "SERWIS*", "MARKETING*",
+        "REKLAM*", "KURIER*", "POCZTA POLSKA", "INPOST", "DHL", "DPD", "SZKOLENI*", "BHP", "MEDYCYNA PRACY",
+        "MEDYCYNY PRACY", "MEDYCYNIE PRACY", "TLUMACZ*"
     ];
 
     // Operatorów Plus i Play rozpoznajemy po nazwach prawnych (POLKOMTEL, P4),

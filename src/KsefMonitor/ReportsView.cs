@@ -76,7 +76,11 @@ internal sealed class ReportsView : UserControl
     private CancellationTokenSource? _historyCancellation;
     // Wynik ostatniego uzupełniania historii zostaje widoczny także po
     // przeliczeniu widoku, aby użytkownik zobaczył sukces albo przyczynę błędu.
+    // Tylko w dniu, w którym powstał (aplikacja działa tygodniami w zasobniku);
+    // błąd znika też, gdy historia stała się kompletna (np. po synchronizacji).
     private string? _historyResultText;
+    private bool _historyResultIsSuccess;
+    private DateOnly _historyResultDate;
     private string _ksefGapReason = string.Empty;
     private bool _twoColumns;
 
@@ -652,10 +656,14 @@ internal sealed class ReportsView : UserControl
             return;
         }
         _historyButton.Content = "Uzupełnij historię MyDR";
+        if (_historyResultText is not null && _historyResultDate != DateOnly.FromDateTime(DateTime.Now))
+            _historyResultText = null;
         if (status.IsConfigured && _myDr.GetMissingHistoryMonths().Count == 0)
         {
             // Wszystkie miesiące okna raportów są w archiwum: przycisk nic by nie
-            // zrobił, więc go chowamy i mówimy dlaczego.
+            // zrobił, więc go chowamy i mówimy dlaczego. Dawny błąd lub prośba
+            // o ponowienie przy ukrytym przycisku tylko by myliły.
+            if (!_historyResultIsSuccess) _historyResultText = null;
             _historyButton.Visibility = Visibility.Collapsed;
             _historyStatus.Text = _historyResultText ??
                 $"Historia MyDR z ostatnich {ReportSettings.AllowedPeriods.Max()} miesięcy jest kompletna — uzupełnianie nie jest potrzebne.";
@@ -683,13 +691,13 @@ internal sealed class ReportsView : UserControl
         catch (Exception exception)
         {
             _store.Log.Warning("Raporty", "Nie udało się oszacować kosztu uzupełnienia historii MyDR.", exception);
-            _historyResultText = "Nie udało się przygotować uzupełniania historii. Spróbuj ponownie.";
+            SetHistoryResult("Nie udało się przygotować uzupełniania historii. Spróbuj ponownie.", success: false);
             UpdateHistoryButton();
             return;
         }
         if (!estimate.IsNeeded)
         {
-            _historyResultText = null;
+            SetHistoryResult(null, success: false);
             UpdateHistoryButton();
             return;
         }
@@ -724,31 +732,32 @@ internal sealed class ReportsView : UserControl
         if (answer != MessageBoxResult.Yes) return;
 
         _historyRunning = true;
-        _historyResultText = null;
+        SetHistoryResult(null, success: false);
         _historyCancellation = new CancellationTokenSource(TimeSpan.FromHours(4));
         _historyStatus.Text = "Pobieranie historii MyDR… postęp widać na dolnym pasku. Możesz dalej korzystać z aplikacji.";
         UpdateHistoryButton();
         try
         {
-            var filledMonths = await _myDr.RefreshHistoryAsync(_historyCancellation.Token).ConfigureAwait(true);
-            _historyResultText = filledMonths > 0
-                ? $"Historia MyDR uzupełniona ({DateTime.Now:HH:mm})."
-                : _myDr.GetMissingHistoryMonths().Count == 0
-                    ? "Historia MyDR jest już kompletna — nie wysłano żadnego zapytania."
-                    : "Nie uzupełniono historii MyDR (operację przerwano). Spróbuj ponownie.";
+            var filledMonths = await _myDr.RefreshHistoryAsync(_historyCancellation.Token, ConfirmHigherHistoryCost).ConfigureAwait(true);
+            if (filledMonths > 0)
+                SetHistoryResult($"Historia MyDR uzupełniona ({DateTime.Now:HH:mm}).", success: true);
+            else if (_myDr.GetMissingHistoryMonths().Count == 0)
+                SetHistoryResult("Historia MyDR jest już kompletna — nie wysłano żadnego zapytania.", success: true);
+            else
+                SetHistoryResult("Nie uzupełniono historii MyDR (operację przerwano). Spróbuj ponownie.", success: false);
         }
         catch (OperationCanceledException)
         {
-            _historyResultText = "Przerwano pobieranie historii. Już przeliczone wizyty zostaną wykorzystane przy kolejnej próbie dzisiaj.";
+            SetHistoryResult("Przerwano pobieranie historii. Już przeliczone wizyty zostaną wykorzystane przy kolejnej próbie dzisiaj.", success: false);
         }
         catch (InvalidOperationException exception) when (exception.Message.Contains("już trwa", StringComparison.Ordinal))
         {
-            _historyResultText = "Trwa inna synchronizacja MyDR. Spróbuj ponownie za chwilę.";
+            SetHistoryResult("Trwa inna synchronizacja MyDR. Spróbuj ponownie za chwilę.", success: false);
         }
         catch (Exception exception)
         {
             _store.Log.Warning("Raporty", "Nie udało się uzupełnić historii MyDR.", exception);
-            _historyResultText = UserFacingErrors.ForMyDrSynchronization(exception);
+            SetHistoryResult(UserFacingErrors.ForMyDrSynchronization(exception), success: false);
         }
         finally
         {
@@ -757,6 +766,38 @@ internal sealed class ReportsView : UserControl
             _historyCancellation = null;
             UpdateHistoryButton();
             Invalidate();
+        }
+    }
+
+    private void SetHistoryResult(string? text, bool success)
+    {
+        _historyResultText = text;
+        _historyResultIsSuccess = text is not null && success;
+        _historyResultDate = DateOnly.FromDateTime(DateTime.Now);
+    }
+
+    // Wywoływane z wątku synchronizacji, gdy po liście wizyt koszt wyraźnie
+    // przekracza potwierdzony szacunek (średnia z archiwum bywa zaniżona).
+    private bool ConfirmHigherHistoryCost(int estimatedRequests, int exactRequests)
+    {
+        try
+        {
+            return Dispatcher.Invoke(() =>
+            {
+                var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+                return MessageBox.Show(
+                    owner,
+                    MyDrRequestBudget.HigherCostQuestion(estimatedRequests, exactRequests, _myDr.GetRequestUsage()),
+                    "Uzupełnianie historii MyDR",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No) == MessageBoxResult.Yes;
+            });
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or OperationCanceledException)
+        {
+            // Aplikacja się zamyka: bez zgody nie kontynuujemy.
+            return false;
         }
     }
 
