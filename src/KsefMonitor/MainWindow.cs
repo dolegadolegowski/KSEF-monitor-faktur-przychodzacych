@@ -93,8 +93,10 @@ internal sealed class MainWindow : Window
         Content = BuildContent();
         RestoreWindowPlacement();
 
-        _trayIcon = TrayIconFactory.Create();
-        Icon = TrayIconFactory.CreateImageSource(_trayIcon);
+        // Ikona traya w rozmiarze systemowym (ostra przy 16–24 px), a okno
+        // dostaje pełną, wielorozdzielczą ikonę.
+        _trayIcon = TrayIconFactory.CreateTrayIcon();
+        Icon = TrayIconFactory.CreateImageSource();
         _trayMenu = BuildTrayMenu();
         _notifyIcon = BuildNotifyIcon();
         _synchronization.StatusChanged += OnStatusChanged;
@@ -1391,6 +1393,9 @@ internal sealed class MainWindow : Window
     {
         if (_reallyClose) return;
         _reallyClose = true;
+        // Otwarte ustawienia nie mogą blokować zamknięcia (np. dla aktualizacji)
+        // pytaniem o niezapisane zmiany.
+        _settingsWindow?.PrepareForApplicationExit();
         SaveWindowPlacement();
         _clock.Stop();
         _updateCheckTimer.Stop();
