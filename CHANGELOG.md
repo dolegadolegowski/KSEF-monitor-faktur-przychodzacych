@@ -5,12 +5,15 @@
 - Oznaczenie `NOWA` i zielone podświetlenie są widoczne tylko w dniu (czasu polskiego), w którym faktura pojawiła się w aplikacji; następnego dnia znikają same, a wcześniej po otwarciu faktury.
 - Nowa zakładka `Raporty`: wykres ostatnich miesięcy z przychodem MyDR, kosztami KSeF, dochodem i marżą, kosztami faktur od lekarzy oddzielonymi od pozostałych, wynikiem na lekarza, strukturą kosztów oraz listą dostawców z kategoriami; eksport do CSV.
 - Raporty mogą jednorazowo uzupełnić historię MyDR do 12 miesięcy; starsze miesiące trafiają do lokalnego archiwum podsumowań.
+- Miesiące bez pełnych danych KSeF lub MyDR są w raportach oznaczone jako `brak danych` i nie zaniżają dochodu, marży ani udziału faktur od lekarzy.
 - Lista faktur KSeF obejmuje 12 miesięcy; brakująca historia jest uzupełniana bez zaległych oznaczeń `NOWA` i powiadomień.
 - Dane dostępowe KSeF i MyDR są zachowywane przy aktualizacjach: zapis i odczyt ponawiają chwilowe blokady plików (np. przez antywirus po restarcie), nieczytelne poświadczenia nie są nadpisywane, zmiana tokena MyDR nie kasuje historii, a odnowiony Refresh Token jest bezpiecznie zapisywany ponownie, gdy pierwszy zapis się nie uda.
 - Po chwilowym błędzie lub limicie 429 synchronizacja MyDR jest ponawiana jeszcze tego samego dnia zamiast dopiero następnego.
 - Po wybudzeniu komputera ze snu terminy synchronizacji KSeF i MyDR są przeliczane od nowa.
 - Lista wizyt MyDR jest pobierana tylko do dnia bieżącego i ponawiana przy niespójnej paginacji.
 - Okresowe sprawdzanie dostępności aktualizacji w tle, także gdy aplikacja działa w trayu.
+- Kliknięcie dymka o aktualizacji pokazuje okno z przyciskiem `Aktualizuj` zamiast otwierać fakturę z wcześniejszego powiadomienia.
+- Uszkodzony plik historii MyDR jest odkładany jako kopia zamiast trwale blokować synchronizację, a chwilowy błąd odczytu nie kasuje historii ani zapisanych danych dostępowych.
 - Testy uruchamiane automatycznie na Windows przy każdym wypchnięciu gałęzi i pull requeście; wydanie sprawdza spójność `Version`, `AssemblyVersion`, `FileVersion` i `InformationalVersion` z tagiem.
 - Skrypty publikacji zwracają błąd i nie pozostawiają starego EXE, gdy `dotnet publish` się nie powiedzie.
 
