@@ -28,12 +28,16 @@ internal sealed class ReportSettings
     public Dictionary<string, string> SellerCategories { get; set; } = new(StringComparer.Ordinal);
     public int PeriodMonths { get; set; } = 6;
 
+    // Raporty pokazują 3 lub 6 ostatnich miesięcy (z bieżącym). Dłuższy okres
+    // wymagałby pobierania z MyDR historii, na którą nie starcza limitu zapytań.
+    public static IReadOnlyList<int> AllowedPeriods { get; } = [3, 6];
+
     public void NormalizeAfterLoad()
     {
         SellerCategories = (SellerCategories ?? new Dictionary<string, string>())
             .Where(pair => !string.IsNullOrWhiteSpace(pair.Key) && CostCategory.IsKnown(pair.Value))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
-        if (PeriodMonths is not (3 or 6 or 12)) PeriodMonths = 6;
+        if (!AllowedPeriods.Contains(PeriodMonths)) PeriodMonths = 6;
     }
 
     public ReportSettings Snapshot() => new()

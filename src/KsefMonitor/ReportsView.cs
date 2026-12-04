@@ -47,8 +47,11 @@ internal sealed class ReportsView : UserControl
     private readonly AppStore _store;
     private readonly SynchronizationService _ksef;
     private readonly MyDrSynchronizationService _myDr;
-    private readonly Func<DateTime> _getSelectedMonth;
-    private readonly Action<DateTime> _selectMonth;
+    // Raporty mają własny wybór miesiąca, niezależny od listy faktur.
+    // null = bieżący miesiąc (także po północy na przełomie miesięcy).
+    private DateOnly? _selectedMonth;
+    private readonly Button _previousMonth = new() { Content = "←", Width = 28, Height = 28, Cursor = Cursors.Hand, ToolTip = "Poprzedni miesiąc. Alt+strzałka w lewo" };
+    private readonly Button _nextMonth = new() { Content = "→", Width = 28, Height = 28, Cursor = Cursors.Hand, ToolTip = "Następny miesiąc. Alt+strzałka w prawo" };
     private readonly ReportSettings _settings;
     private readonly StackPanel _content = new() { Margin = new Thickness(24, 12, 24, 24) };
     private readonly Dictionary<int, Button> _periodButtons = new();
@@ -80,15 +83,11 @@ internal sealed class ReportsView : UserControl
     public ReportsView(
         AppStore store,
         SynchronizationService ksef,
-        MyDrSynchronizationService myDr,
-        Func<DateTime> getSelectedMonth,
-        Action<DateTime> selectMonth)
+        MyDrSynchronizationService myDr)
     {
         _store = store;
         _ksef = ksef;
         _myDr = myDr;
-        _getSelectedMonth = getSelectedMonth;
-        _selectMonth = selectMonth;
         _settings = store.LoadReportSettings();
 
         _categoryCard = CreateCard("Struktura kosztów", _categoryContent);
@@ -116,7 +115,11 @@ internal sealed class ReportsView : UserControl
             Focusable = false
         };
 
-        _chart.MonthClicked += (_, month) => _selectMonth(new DateTime(month.Year, month.Month, 1));
+        _chart.MonthClicked += (_, month) => SelectMonth(new DateOnly(month.Year, month.Month, 1));
+        _previousMonth.Click += (_, _) => ChangeMonth(-1);
+        _nextMonth.Click += (_, _) => ChangeMonth(1);
+        AutomationProperties.SetName(_previousMonth, "Poprzedni miesiąc raportu");
+        AutomationProperties.SetName(_nextMonth, "Następny miesiąc raportu");
         IsVisibleChanged += (_, _) =>
         {
             if (IsVisible && _dirty) Rebuild();
@@ -127,6 +130,33 @@ internal sealed class ReportsView : UserControl
             if (wide != _twoColumns) ApplyDetailLayout(wide);
         };
     }
+
+    // Zmiana miesiąca w obrębie wybranego okresu (3 lub 6 ostatnich miesięcy,
+    // licząc od bieżącego). Używane przez strzałki i Alt+strzałki.
+    public void ChangeMonth(int offset)
+    {
+        var (oldest, current) = GetPeriodWindow();
+        var selected = ClampToWindow(_selectedMonth ?? current, oldest, current);
+        SelectMonth(selected.AddMonths(offset));
+    }
+
+    private void SelectMonth(DateOnly month)
+    {
+        var (oldest, current) = GetPeriodWindow();
+        var clamped = ClampToWindow(month, oldest, current);
+        _selectedMonth = clamped == current ? null : clamped;
+        Rebuild();
+    }
+
+    private (DateOnly Oldest, DateOnly Current) GetPeriodWindow()
+    {
+        var today = MyDrDailySchedule.GetWarsawDate(DateTimeOffset.UtcNow);
+        var current = new DateOnly(today.Year, today.Month, 1);
+        return (current.AddMonths(-(_settings.PeriodMonths - 1)), current);
+    }
+
+    private static DateOnly ClampToWindow(DateOnly month, DateOnly oldest, DateOnly current) =>
+        month < oldest ? oldest : month > current ? current : month;
 
     // Wywoływane przy zmianie faktur, MyDR, miesiąca lub dnia. Gdy zakładka
     // jest niewidoczna, odkładamy przeliczenie do jej otwarcia.
@@ -150,7 +180,7 @@ internal sealed class ReportsView : UserControl
             Foreground = MutedBrush,
             Margin = new Thickness(0, 0, 8, 0)
         });
-        foreach (var months in new[] { 3, 6, 12 })
+        foreach (var months in ReportSettings.AllowedPeriods)
         {
             var button = new Button
             {
@@ -178,7 +208,7 @@ internal sealed class ReportsView : UserControl
         _historyButton.Padding = new Thickness(10, 4, 10, 4);
         _historyButton.Margin = new Thickness(0, 0, 6, 0);
         _historyButton.Cursor = Cursors.Hand;
-        _historyButton.ToolTip = "Jednorazowo pobiera z MyDR obrót z ostatnich 12 miesięcy, aby wykresy pokazywały pełną historię.";
+        _historyButton.ToolTip = $"Jednorazowo pobiera z MyDR obrót brakujących miesięcy z ostatnich {ReportSettings.AllowedPeriods.Max()} miesięcy, aby wykres był kompletny.";
         _historyButton.Click += async (_, _) => await ToggleHistoryAsync().ConfigureAwait(true);
         actions.Children.Add(_historyStatus);
         actions.Children.Add(_historyButton);
@@ -196,7 +226,13 @@ internal sealed class ReportsView : UserControl
     private UIElement BuildSelectedMonthSection()
     {
         var panel = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
-        panel.Children.Add(_selectedTitle);
+        var title = new StackPanel { Orientation = Orientation.Horizontal };
+        _selectedTitle.VerticalAlignment = VerticalAlignment.Center;
+        _selectedTitle.Margin = new Thickness(10, 0, 10, 0);
+        title.Children.Add(_previousMonth);
+        title.Children.Add(_selectedTitle);
+        title.Children.Add(_nextMonth);
+        panel.Children.Add(title);
         panel.Children.Add(_kpis);
         panel.Children.Add(_periodSummary);
         return panel;
@@ -242,9 +278,11 @@ internal sealed class ReportsView : UserControl
         try
         {
             var today = MyDrDailySchedule.GetWarsawDate(DateTimeOffset.UtcNow);
-            var currentMonth = new DateOnly(today.Year, today.Month, 1);
-            var selected = _getSelectedMonth();
-            var selectedMonth = new DateOnly(selected.Year, selected.Month, 1);
+            var (oldestMonth, currentMonth) = GetPeriodWindow();
+            var selectedMonth = ClampToWindow(_selectedMonth ?? currentMonth, oldestMonth, currentMonth);
+            _selectedMonth = selectedMonth == currentMonth ? null : selectedMonth;
+            _previousMonth.IsEnabled = selectedMonth > oldestMonth;
+            _nextMonth.IsEnabled = selectedMonth < currentMonth;
             var invoices = _ksef.GetInvoicesSnapshot();
             var allMyDr = _myDr.GetAllMonthSummaries();
             var knownDoctors = allMyDr
@@ -630,7 +668,7 @@ internal sealed class ReportsView : UserControl
         var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
         var answer = MessageBox.Show(
             owner,
-            "Aplikacja pobierze z MyDR wizyty z ostatnich 12 miesięcy i przeliczy obrót miesięcy, których jeszcze nie ma w historii.\n\n" +
+            $"Aplikacja pobierze z MyDR wizyty z ostatnich {ReportSettings.AllowedPeriods.Max()} miesięcy i przeliczy obrót miesięcy, których jeszcze nie ma w historii.\n\n" +
             "Każda wcześniej nieprzeliczona wizyta to jedno zapytanie do MyDR (np. 500 wizyt miesięcznie ≈ 4 000 zapytań). " +
             "Bezpłatny pakiet MyDR obejmuje ok. 5 000 zapytań miesięcznie, a pobieranie może potrwać kilkadziesiąt minut. " +
             "Wystarczy zrobić to raz — później aplikacja sama zachowuje kolejne miesiące.\n\nKontynuować?",

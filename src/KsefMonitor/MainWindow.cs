@@ -149,16 +149,18 @@ internal sealed class MainWindow : Window
     private Grid BuildContent()
     {
         var root = new Grid();
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
+        // Miesiąc, sumy faktur i obrotu MyDR oraz odświeżanie dotyczą listy
+        // faktur, więc nagłówek jest częścią zakładki „Faktury”. Raporty mają
+        // własny wybór miesiąca i okresu.
         var header = new Border
         {
             Background = Brushes.White,
             BorderBrush = new SolidColorBrush(Color.FromRgb(225, 229, 235)),
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(20, 11, 20, 11)
+            Padding = new Thickness(24, 11, 24, 11)
         };
         var headerGrid = new Grid();
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -220,7 +222,6 @@ internal sealed class MainWindow : Window
         Grid.SetColumn(actions, 2);
         headerGrid.Children.Add(actions);
         header.Child = headerGrid;
-        root.Children.Add(header);
 
         _grid.ItemsSource = _rows;
         _grid.AutoGenerateColumns = false;
@@ -297,7 +298,9 @@ internal sealed class MainWindow : Window
         _grid.PreviewKeyDown += OnGridPreviewKeyDown;
         var listArea = new Grid();
         listArea.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        listArea.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         listArea.RowDefinitions.Add(new RowDefinition());
+        listArea.Children.Add(header);
         var filters = new DockPanel { Margin = new Thickness(24, 10, 24, 0), LastChildFill = true };
         var choices = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         foreach (var choice in new[] { _onlyNew, _onlyCorrections })
@@ -336,8 +339,9 @@ internal sealed class MainWindow : Window
         _search.TextChanged += (_, _) => ApplyLocalFilters();
         AutomationProperties.SetName(_search, "Szukaj faktury po sprzedawcy, NIP-ie lub numerze");
         filters.Children.Add(_search);
+        Grid.SetRow(filters, 1);
         listArea.Children.Add(filters);
-        Grid.SetRow(_grid, 1);
+        Grid.SetRow(_grid, 2);
         listArea.Children.Add(_grid);
         _emptyMessage.HorizontalAlignment = HorizontalAlignment.Center;
         _emptyMessage.VerticalAlignment = VerticalAlignment.Center;
@@ -346,14 +350,10 @@ internal sealed class MainWindow : Window
         _emptyMessage.MaxWidth = 500;
         _emptyMessage.Margin = new Thickness(30);
         _emptyMessage.IsHitTestVisible = false;
-        Grid.SetRow(_emptyMessage, 1);
+        Grid.SetRow(_emptyMessage, 2);
         listArea.Children.Add(_emptyMessage);
         _invoicesTab.Content = listArea;
-        _reports = new ReportsView(_store, _synchronization, _myDrSynchronization, () => _displayMonth, month =>
-        {
-            _displayMonth = month;
-            RefreshRows();
-        });
+        _reports = new ReportsView(_store, _synchronization, _myDrSynchronization);
         _reportsTab.Content = _reports;
         foreach (var tab in new[] { _invoicesTab, _reportsTab })
         {
@@ -366,10 +366,15 @@ internal sealed class MainWindow : Window
         _tabs.Items.Add(_invoicesTab);
         _tabs.Items.Add(_reportsTab);
         _tabs.Margin = new Thickness(16, 10, 16, 0);
+        // Suma widocznych faktur w stopce dotyczy tylko listy faktur.
+        _tabs.SelectionChanged += (_, e) =>
+        {
+            if (!ReferenceEquals(e.OriginalSource, _tabs)) return;
+            _filteredSummary.Visibility = _tabs.SelectedItem == _reportsTab ? Visibility.Collapsed : Visibility.Visible;
+        };
         _tabs.Padding = new Thickness(0);
         _tabs.BorderThickness = new Thickness(0, 1, 0, 0);
         _tabs.Background = Brushes.Transparent;
-        Grid.SetRow(_tabs, 1);
         root.Children.Add(_tabs);
         var view = CollectionViewSource.GetDefaultView(_rows);
         view.SortDescriptions.Add(new SortDescription(nameof(InvoiceRow.IssueDateSortValue), ListSortDirection.Descending));
@@ -433,14 +438,18 @@ internal sealed class MainWindow : Window
             else if (key is Key.D2 or Key.NumPad2 && Keyboard.Modifiers == ModifierKeys.Control) { _tabs.SelectedItem = _reportsTab; e.Handled = true; }
             else if (key == Key.F5) { _ = RefreshManuallyAsync(); e.Handled = true; }
             else if (Keyboard.Modifiers == ModifierKeys.Alt && key is Key.Left or Key.Right)
-            { ChangeMonth(key == Key.Left ? -1 : 1); e.Handled = true; }
+            {
+                if (_tabs.SelectedItem == _reportsTab) _reports?.ChangeMonth(key == Key.Left ? -1 : 1);
+                else ChangeMonth(key == Key.Left ? -1 : 1);
+                e.Handled = true;
+            }
         };
         _versionButton.Click += (_, _) => OpenSettings();
         footerActions.Children.Add(_versionButton);
         Grid.SetColumn(footerActions, 1);
         footerGrid.Children.Add(footerActions);
         footer.Child = footerGrid;
-        Grid.SetRow(footer, 2);
+        Grid.SetRow(footer, 1);
         root.Children.Add(footer);
         return root;
     }
