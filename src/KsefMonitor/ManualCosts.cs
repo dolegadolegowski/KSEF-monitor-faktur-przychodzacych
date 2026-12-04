@@ -112,7 +112,7 @@ internal static class ManualCosts
         return index < 0 ? int.MaxValue : index;
     }
 
-    // Akceptuje zapis polski („1 800,50”, „1.800,50”) i niezależny od kultury
+    // Akceptuje zapis polski („1 800,50”, „1.800,50”, „2.500”) i niezależny od kultury
     // („1800.50”, „1,800.50”), z opcjonalnym „zł”/„PLN” na końcu.
     public static bool TryParseAmount(string? text, out decimal amount, out string error)
     {
@@ -138,29 +138,67 @@ internal static class ManualCosts
             return false;
         }
 
+        // O części ułamkowej decyduje liczba cyfr w tekście, nie wartość:
+        // inaczej „1.800” albo „12,300” po cichu stałyby się 1,80 i 12,30 zł.
         var lastComma = value.LastIndexOf(',');
         var lastDot = value.LastIndexOf('.');
+        var integerPart = value;
+        var fraction = string.Empty;
+        var hasFraction = false;
+        char? groupSeparator = null;
         if (lastComma >= 0 && lastDot >= 0)
         {
             // Późniejszy separator jest dziesiętny, wcześniejszy — separatorem tysięcy.
-            var (decimalSeparator, groupSeparator) = lastComma > lastDot ? (',', '.') : ('.', ',');
-            value = value.Replace(groupSeparator.ToString(), string.Empty, StringComparison.Ordinal);
-            if (value.Count(character => character == decimalSeparator) != 1) return Invalid(out error);
-            value = value.Replace(decimalSeparator, '.');
+            var decimalIndex = Math.Max(lastComma, lastDot);
+            groupSeparator = lastComma > lastDot ? '.' : ',';
+            integerPart = value[..decimalIndex];
+            fraction = value[(decimalIndex + 1)..];
+            hasFraction = true;
         }
-        else if (lastComma >= 0)
+        else if (lastComma >= 0 || lastDot >= 0)
         {
-            if (value.Count(character => character == ',') != 1) return Invalid(out error);
-            value = value.Replace(',', '.');
-        }
-        else if (lastDot >= 0 && value.Count(character => character == '.') > 1)
-        {
-            // „1.800.000” — kropki jako separatory tysięcy.
-            value = value.Replace(".", string.Empty, StringComparison.Ordinal);
+            var separator = lastComma >= 0 ? ',' : '.';
+            var index = value.IndexOf(separator);
+            if (value.Count(character => character == separator) > 1)
+            {
+                // „1.800.000” — wyłącznie separatory tysięcy.
+                groupSeparator = separator;
+            }
+            else if (index > 0 && value.Length - index - 1 == 3 && value.All(character => char.IsAsciiDigit(character) || character == separator))
+            {
+                // Pojedyncza kropka i trzy cyfry to po polsku tysiące („2.500 zł”),
+                // tak jak w „1.800.000”; przecinek z trzema cyframi jest niejednoznaczny.
+                if (separator == ',')
+                {
+                    error = "Niejednoznaczna kwota — wpisz np. 1 800 albo 1800,00.";
+                    return false;
+                }
+                groupSeparator = separator;
+            }
+            else
+            {
+                integerPart = value[..index];
+                fraction = value[(index + 1)..];
+                hasFraction = true;
+            }
         }
 
-        if (value.Length == 0 || !value.All(character => char.IsAsciiDigit(character) || character == '.') ||
-            !decimal.TryParse(value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var parsed))
+        if (groupSeparator is { } group)
+        {
+            var groups = integerPart.Split(group);
+            if (groups[0].Length is < 1 or > 3 || groups.Skip(1).Any(part => part.Length != 3)) return Invalid(out error);
+            integerPart = string.Concat(groups);
+        }
+        if (integerPart.Length == 0 || !integerPart.All(char.IsAsciiDigit) ||
+            (hasFraction && (fraction.Length == 0 || !fraction.All(char.IsAsciiDigit))))
+            return Invalid(out error);
+        if (fraction.Length > 2)
+        {
+            error = "Kwota może mieć najwyżej 2 miejsca po przecinku.";
+            return false;
+        }
+        if (!decimal.TryParse(hasFraction ? integerPart + "." + fraction : integerPart,
+                NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var parsed))
             return Invalid(out error);
         if (parsed <= 0m)
         {
@@ -170,11 +208,6 @@ internal static class ManualCosts
         if (parsed > MaxAmount)
         {
             error = "Kwota jest zbyt duża.";
-            return false;
-        }
-        if (decimal.Round(parsed, 2) != parsed)
-        {
-            error = "Kwota może mieć najwyżej 2 miejsca po przecinku.";
             return false;
         }
         amount = parsed;
@@ -255,7 +288,9 @@ internal static class ManualCosts
         var ids = new HashSet<Guid>();
         foreach (var source in costs ?? [])
         {
-            if (source is null || source.StartMonth == default || source.Amount <= 0m || source.Amount > MaxAmount)
+            // Najpierw zaokrąglenie: 0,004 zł po zaokrągleniu jest zerem i nie może przejść.
+            var amount = source is null ? 0m : decimal.Round(source.Amount, 2, MidpointRounding.AwayFromZero);
+            if (source is null || source.StartMonth == default || amount <= 0m || amount > MaxAmount)
             {
                 skipped++;
                 continue;
@@ -263,7 +298,7 @@ internal static class ManualCosts
             var cost = source.Clone();
             cost.Name = string.IsNullOrWhiteSpace(cost.Name) ? "Koszt własny" : cost.Name.Trim();
             cost.Kind = string.IsNullOrWhiteSpace(cost.Kind) ? ManualCostKind.Other : cost.Kind;
-            cost.Amount = decimal.Round(cost.Amount, 2, MidpointRounding.AwayFromZero);
+            cost.Amount = amount;
             cost.StartMonth = FirstDay(cost.StartMonth);
             cost.EndMonth = cost.Recurring && cost.EndMonth is { } end ? FirstDay(end) : null;
             if (cost.EndMonth is { } last && last < cost.StartMonth)

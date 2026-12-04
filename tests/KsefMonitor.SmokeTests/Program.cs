@@ -581,11 +581,18 @@ static void TestManualCosts()
     foreach (var (text, expected) in new[]
              {
                  ("1 800,50", 1800.50m), ("1800.50", 1800.50m), ("1 800,50 zł", 1800.50m), ("1.800,50", 1800.50m),
-                 ("1,800.50", 1800.50m), ("1800", 1800m), ("0,5", 0.5m), ("1.800.000", 1800000m), (" 99,9 PLN ", 99.9m)
+                 ("1,800.50", 1800.50m), ("1800", 1800m), ("0,5", 0.5m), ("1.800.000", 1800000m), (" 99,9 PLN ", 99.9m),
+                 ("1.800", 1800m), ("2.500 zł", 2500m), ("1,800,000", 1800000m), ("1.800,5", 1800.5m), ("12.30", 12.30m)
              })
         Require(ManualCosts.TryParseAmount(text, out var amount, out _) && amount == expected, $"Nie odczytano kwoty „{text}”.");
-    foreach (var text in new[] { "", "  ", "0", "0,00", "-5", "12,345", "abc", "1,2,3", "1e5", "100000001" })
+    foreach (var text in new[]
+             {
+                 "", "  ", "0", "0,00", "-5", "12,345", "abc", "1,2,3", "1e5", "100000001", "12,300", "1,800", "1.800,505",
+                 "1800.500", "1.80,50", "12.3456", "1800,", ",50", "1.8.00"
+             })
         Require(!ManualCosts.TryParseAmount(text, out _, out var error) && error.Length > 0, $"Zaakceptowano niepoprawną kwotę „{text}”.");
+    Require(!ManualCosts.TryParseAmount("12,300", out _, out var ambiguous) && ambiguous.StartsWith("Niejednoznaczna", StringComparison.Ordinal),
+        "Kwota „12,300” nie jest zgłaszana jako niejednoznaczna.");
 
     // Walidacja i kończenie kosztów powtarzanych.
     Require(ManualCosts.Validate(zus) is null && ManualCosts.Validate(books) is null, "Poprawny koszt własny odrzucony przez walidację.");
@@ -625,11 +632,12 @@ static void TestManualCosts()
           {"Id":"{{duplicateId}}","Name":" ZUS ","Kind":"ZUS i składki","Amount":1800,"StartMonth":"2026-09-15","Recurring":false,"EndMonth":"2026-12-01"},
           {"Id":"{{duplicateId}}","Name":"Nowy rodzaj","Kind":"Rodzaj z nowszej wersji","Amount":10.005,"StartMonth":"2026-09-01","Recurring":true},
           {"Id":"{{Guid.NewGuid()}}","Name":"Zero","Kind":"Podatki","Amount":0,"StartMonth":"2026-09-01"},
+          {"Id":"{{Guid.NewGuid()}}","Name":"Prawie zero","Kind":"Podatki","Amount":0.004,"StartMonth":"2026-09-01"},
           {"Id":"{{Guid.NewGuid()}}","Name":"Odwrócony","Kind":"Podatki","Amount":5,"StartMonth":"2026-09-01","Recurring":true,"EndMonth":"2026-08-01"},
           null
         ]}
         """);
-    Require(messy.Skipped == 3 && messy.Costs.Count == 2 && messy.Costs[0].Name == "ZUS" &&
+    Require(messy.Skipped == 4 && messy.Costs.Count == 2 && messy.Costs[0].Name == "ZUS" &&
             messy.Costs[0].StartMonth == september && messy.Costs[0].EndMonth is null &&
             messy.Costs[1].Id != duplicateId && messy.Costs[1].Kind == "Rodzaj z nowszej wersji" && messy.Costs[1].Amount == 10.01m,
         "Odczyt pliku kosztów własnych nie normalizuje albo nie odrzuca niepoprawnych wpisów.");

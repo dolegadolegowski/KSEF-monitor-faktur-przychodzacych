@@ -132,6 +132,13 @@ internal sealed class AppStore
                     allowBackupWhenPrimaryLocked: false);
                 if (data.Skipped == 0) return new ManualCostsLoadResult(data.Costs, true, null);
                 var copy = KeepManualCostsAsideLocked(move: false);
+                if (copy is not null)
+                {
+                    // Pominięte wpisy są już w kopii; zapis oczyszczonej listy sprawia,
+                    // że ostrzeżenie i kolejne kopie nie wracają przy każdym starcie.
+                    try { AtomicWrite(path, ManualCosts.Serialize(data.Costs)); }
+                    catch (Exception exception) { Log.Warning("Raporty", "Nie zapisano oczyszczonej listy kosztów własnych.", exception); }
+                }
                 Log.Warning("Raporty", $"Pominięto nieprawidłowe wpisy kosztów własnych: {data.Skipped}." +
                     (copy is null ? " Nie udało się zachować kopii pliku." : $" Kopię pliku zachowano jako {Path.GetFileName(copy)}."));
                 return copy is null
