@@ -758,9 +758,14 @@ internal sealed class SettingsWindow : Window
                 return false;
             }
 
+            // Nowy Refresh Token lub sekret dla tego samego Client ID to nadal
+            // to samo konto MyDR. Zachowanie identyfikatora połączenia nie kasuje
+            // historii obrotu i cache wizyt potrzebnych raportom.
+            var sameAccount = savedCredentials is not null &&
+                              string.Equals(clientId, savedCredentials.ClientId, StringComparison.Ordinal);
             var credentials = new MyDrCredentials
             {
-                ConnectionId = Guid.NewGuid(),
+                ConnectionId = sameAccount ? savedCredentials!.ConnectionId : Guid.NewGuid(),
                 ClientId = clientId,
                 ClientSecret = clientSecret,
                 RefreshToken = refreshToken

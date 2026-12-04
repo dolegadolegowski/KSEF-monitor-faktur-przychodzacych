@@ -50,6 +50,10 @@ TestPdfStructure();
 TestMonthlyInvoiceSummary();
 TestInvoiceAmountSortKey();
 TestInvoiceNewState();
+TestNewBadgeExpiresNextDay();
+TestBusinessReport();
+TestSellerClassifier();
+TestMyDrMonthArchive();
 TestStateContextIsolation();
 TestStatusBanner();
 TestUserFacingErrors();
@@ -279,7 +283,8 @@ static void TestLocalInvoiceFilters()
     var invoice = new StoredInvoice
     {
         KsefNumber = "KSEF-123", InvoiceNumber = "FV/10/2026", SellerName = "Klinika Żółta", SellerNip = "5265877635",
-        IssueDate = new DateOnly(2026, 10, 5), GrossAmount = -123m, Currency = "PLN", InvoiceType = "Kor"
+        IssueDate = new DateOnly(2026, 10, 5), GrossAmount = -123m, Currency = "PLN", InvoiceType = "Kor",
+        DiscoveredAtUtc = DateTimeOffset.UtcNow
     };
     var filter = new InvoiceListFilter(2026, 10, "klinika", true, true, "PLN");
     Require(filter.Matches(invoice), "Wyszukiwanie i połączone filtry nie znajdują korekty.");
@@ -418,7 +423,7 @@ static void TestInvoiceAmountSortKey()
 
 static void TestInvoiceNewState()
 {
-    var invoice = new StoredInvoice { KsefNumber = "KSEF-NEW", InvoiceNumber = "FV/NEW/1" };
+    var invoice = new StoredInvoice { KsefNumber = "KSEF-NEW", InvoiceNumber = "FV/NEW/1", DiscoveredAtUtc = DateTimeOffset.UtcNow };
     var row = new InvoiceRow { Source = invoice };
     Require(invoice.IsNew && row.IsNew && row.NewLabel == "NOWA",
         "Nowa faktura nie otrzymała spójnego oznaczenia w modelu wiersza.");
@@ -431,6 +436,146 @@ static void TestInvoiceNewState()
         "Zmiana oryginalnej faktury zmodyfikowała wcześniejszą migawkę listy.");
     Require(!invoice.Snapshot().IsNew,
         "Nowa migawka nie zachowała informacji o obejrzeniu faktury.");
+}
+
+static void TestNewBadgeExpiresNextDay()
+{
+    // Zima (CET, UTC+1): 23:30 w Warszawie to 22:30 UTC.
+    var winter = new StoredInvoice { KsefNumber = "KSEF-DAY", DiscoveredAtUtc = DateTimeOffset.Parse("2026-12-04T22:30:00Z", CultureInfo.InvariantCulture) };
+    Require(winter.IsNewAt(DateTimeOffset.Parse("2026-12-04T22:59:00Z", CultureInfo.InvariantCulture)),
+        "Faktura odkryta dzisiaj nie ma oznaczenia NOWA.");
+    Require(!winter.IsNewAt(DateTimeOffset.Parse("2026-12-04T23:01:00Z", CultureInfo.InvariantCulture)),
+        "Oznaczenie NOWA nie znika o północy czasu polskiego (CET).");
+    Require(!winter.IsNewAt(DateTimeOffset.Parse("2026-12-06T10:00:00Z", CultureInfo.InvariantCulture)),
+        "Oznaczenie NOWA pozostaje w kolejnych dniach.");
+
+    // Lato (CEST, UTC+2): 00:30 w Warszawie to jeszcze poprzedni dzień w UTC.
+    var summer = new StoredInvoice { KsefNumber = "KSEF-SUMMER", DiscoveredAtUtc = DateTimeOffset.Parse("2026-07-10T22:30:00Z", CultureInfo.InvariantCulture) };
+    Require(summer.IsNewAt(DateTimeOffset.Parse("2026-07-11T09:00:00Z", CultureInfo.InvariantCulture)),
+        "Faktura odkryta po północy CEST nie jest NOWA w tym samym dniu czasu polskiego.");
+    Require(!summer.IsNewAt(DateTimeOffset.Parse("2026-07-11T22:00:00Z", CultureInfo.InvariantCulture)),
+        "Oznaczenie NOWA nie znika o północy czasu polskiego (CEST).");
+
+    var viewed = winter.Snapshot();
+    viewed.ViewedAtUtc = DateTimeOffset.Parse("2026-12-04T22:40:00Z", CultureInfo.InvariantCulture);
+    Require(!viewed.IsNewAt(DateTimeOffset.Parse("2026-12-04T22:45:00Z", CultureInfo.InvariantCulture)),
+        "Otwarta faktura nadal ma oznaczenie NOWA.");
+    Require(!new StoredInvoice().IsNewAt(DateTimeOffset.UtcNow),
+        "Faktura bez daty odkrycia otrzymała oznaczenie NOWA.");
+
+    var json = System.Text.Json.JsonSerializer.Serialize(new StoredInvoice { KsefNumber = "X", DiscoveredAtUtc = DateTimeOffset.UtcNow });
+    Require(!json.Contains("\"IsNew\"", StringComparison.Ordinal), "Wyliczane oznaczenie NOWA jest zapisywane w cache.");
+}
+
+static StoredInvoice ReportInvoice(string number, string seller, string nip, DateOnly date, decimal gross, string currency = "PLN", string type = "VAT") => new()
+{
+    KsefNumber = number, InvoiceNumber = number, SellerName = seller, SellerNip = nip, IssueDate = date,
+    GrossAmount = gross, NetAmount = Math.Round(gross / 1.23m, 2), VatAmount = gross - Math.Round(gross / 1.23m, 2),
+    Currency = currency, InvoiceType = type, DiscoveredAtUtc = DateTimeOffset.UtcNow
+};
+
+static MyDrMonthSummary ReportMyDrMonth(int year, int month, decimal amount, params (long Id, string Name, decimal Amount, int Visits)[] doctors) => new()
+{
+    Year = year, Month = month, GrossAmount = amount, VisitCount = doctors.Sum(d => d.Visits), ServiceCount = doctors.Sum(d => d.Visits),
+    DoctorBreakdownAvailable = true,
+    DoctorTurnovers = doctors.Select(d => new MyDrDoctorTurnover { PersonnelId = d.Id, DisplayName = d.Name, GrossAmount = d.Amount, VisitCount = d.Visits }).ToList()
+};
+
+static void TestBusinessReport()
+{
+    var invoices = new List<StoredInvoice>
+    {
+        ReportInvoice("K1", "Indywidualna Praktyka Lekarska Jan Kowalski", "5265877635", new DateOnly(2026, 11, 3), 6000m),
+        ReportInvoice("K2", "Tauron Sprzedaż sp. z o.o.", "6783121174", new DateOnly(2026, 11, 10), 500m),
+        ReportInvoice("K3", "Hurtownia Medyczna Zdrowie", "1234563218", new DateOnly(2026, 11, 12), 1500m),
+        ReportInvoice("K4", "Hurtownia Medyczna Zdrowie", "1234563218", new DateOnly(2026, 11, 20), -100m, type: "KOR"),
+        ReportInvoice("K5", "Foreign Supplier GmbH", "", new DateOnly(2026, 11, 15), 999m, currency: "EUR"),
+        ReportInvoice("K6", "Anna Nowak Usługi Medyczne", "7792433421", new DateOnly(2026, 10, 2), 3000m),
+        ReportInvoice("K7", "Biuro Rachunkowe Bilans", "9512339876", new DateOnly(2026, 12, 1), 800m)
+    };
+    var months = new Dictionary<(int, int), MyDrMonthSummary>
+    {
+        [(2026, 11)] = ReportMyDrMonth(2026, 11, 20000m, (10, "Jan Kowalski", 15000m, 50), (11, "Anna Nowak", 5000m, 20)),
+        [(2026, 10)] = ReportMyDrMonth(2026, 10, 9000m, (11, "Anna Nowak", 9000m, 30))
+    };
+    var report = BusinessReportCalculator.Build(invoices, (y, m) => months.TryGetValue((y, m), out var v) ? v : null,
+        new DateOnly(2026, 12, 1), 3, new Dictionary<string, string>(), new DateOnly(2026, 12, 4));
+
+    Require(report.Months.Count == 3 && report.Months[0].Month == 10 && report.Months[2].Month == 12,
+        "Raport nie obejmuje kolejnych miesięcy w porządku rosnącym.");
+    var november = report.Find(2026, 11)!;
+    Require(november.Revenue == 20000m && november.Costs == 7900m && november.Income == 12100m,
+        "Raport źle liczy przychód, koszty albo dochód.");
+    Require(november.ForeignCurrencyInvoiceCount == 1 && november.InvoiceCount == 4 && november.CorrectionCount == 1,
+        "Raport miesza waluty albo źle liczy faktury i korekty.");
+    Require(november.DoctorCosts == 6000m && november.OtherCosts == 1900m &&
+            november.CostsByCategory[CostCategory.Premises] == 500m && november.CostsByCategory[CostCategory.Medical] == 1400m,
+        "Raport źle grupuje koszty według kategorii.");
+    var kowalski = november.Doctors.Single(d => d.PersonnelId == 10);
+    Require(kowalski.Revenue == 15000m && kowalski.InvoiceCost == 6000m && kowalski.Result == 9000m && kowalski.CostShare == 0.4m,
+        "Raport nie łączy obrotu lekarza z jego fakturami.");
+    var october = report.Find(2026, 10)!;
+    Require(october.DoctorCosts == 3000m && october.Doctors.Single(d => d.PersonnelId == 11).InvoiceCost == 3000m,
+        "Raport nie rozpoznaje faktury lekarza po imieniu i nazwisku z MyDR.");
+    var december = report.Find(2026, 12)!;
+    Require(december.IsCurrentMonth && december.Revenue is null && december.Income is null && december.Costs == 800m,
+        "Miesiąc bez danych MyDR nie może pokazywać dochodu.");
+    Require(report.TotalRevenue == 29000m && report.TotalIncome == 29000m - 7900m - 3000m,
+        "Suma okresu liczy dochód także dla miesięcy bez przychodu.");
+
+    var manual = BusinessReportCalculator.Build(invoices, (y, m) => months.TryGetValue((y, m), out var v) ? v : null,
+        new DateOnly(2026, 12, 1), 3, new Dictionary<string, string> { ["6783121174"] = CostCategory.Doctors }, new DateOnly(2026, 12, 4));
+    Require(manual.Find(2026, 11)!.DoctorCosts == 6500m &&
+            manual.Find(2026, 11)!.Suppliers.Single(s => s.Nip == "6783121174").IsManualCategory,
+        "Ręczna kategoria dostawcy nie ma pierwszeństwa przed rozpoznaniem automatycznym.");
+
+    var csv = BusinessReportCalculator.ToCsv(report);
+    Require(csv.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length == 4 && csv.Contains("2026-11;20000,00;7900,00", StringComparison.Ordinal),
+        "Eksport CSV raportu ma niepoprawny format.");
+}
+
+static void TestSellerClassifier()
+{
+    var doctors = new[]
+    {
+        new MyDrDoctorTurnover { PersonnelId = 1, DisplayName = "Łukasz Żółkiewski", GrossAmount = 1m, VisitCount = 1 },
+        new MyDrDoctorTurnover { PersonnelId = 2, DisplayName = "Anna Nowak", GrossAmount = 1m, VisitCount = 1 },
+        new MyDrDoctorTurnover { PersonnelId = 3, DisplayName = "Anna Nowak", GrossAmount = 1m, VisitCount = 1 }
+    };
+    var classifier = new SellerClassifier(null, doctors.Take(1));
+    var invoice = new StoredInvoice { SellerName = "LUKASZ ZOLKIEWSKI GABINET", SellerNip = "526-587-76-35" };
+    var result = classifier.Classify(invoice);
+    Require(result.Category == CostCategory.Doctors && result.MatchedPersonnelId == 1,
+        "Dopasowanie lekarza nie ignoruje polskich znaków i wielkości liter.");
+    Require(SellerClassifier.GetSellerKey(invoice) == "5265877635", "Klucz dostawcy nie jest znormalizowanym NIP-em.");
+    Require(classifier.Classify(new StoredInvoice { SellerName = "Łukasz Kowalski Transport" }).Category == CostCategory.Other,
+        "Samo imię lekarza nie może oznaczać faktury lekarza.");
+    var ambiguous = new SellerClassifier(null, doctors.Skip(1)).Classify(new StoredInvoice { SellerName = "Anna Nowak" });
+    Require(ambiguous.Category == CostCategory.Doctors && ambiguous.MatchedPersonnelId is null,
+        "Niejednoznaczne nazwisko nie może zostać przypisane do przypadkowej osoby.");
+    Require(classifier.Classify(new StoredInvoice { SellerName = "Gabinet Lekarski dr Maria Wiśniewska" }).Category == CostCategory.Doctors,
+        "Nazwa praktyki lekarskiej nie trafia do kosztów lekarzy.");
+}
+
+static void TestMyDrMonthArchive()
+{
+    MyDrMonthSummary Month(int year, int month, decimal amount) => new() { Year = year, Month = month, GrossAmount = amount };
+    var previous = new Dictionary<string, MyDrMonthSummary>
+    {
+        ["2024-11"] = Month(2024, 11, 1m),
+        ["2025-12"] = Month(2025, 12, 2m),
+        ["2026-08"] = Month(2026, 8, 3m),
+        ["2026-09"] = Month(2026, 9, 4m)
+    };
+    var computed = new Dictionary<string, MyDrMonthSummary>
+    {
+        ["2026-09"] = Month(2026, 9, 40m),
+        ["2026-12"] = Month(2026, 12, 50m)
+    };
+    var merged = MyDrMonthArchive.Merge(previous, computed, new DateOnly(2026, 9, 1), new DateOnly(2025, 1, 1));
+    Require(!merged.ContainsKey("2024-11") && merged["2025-12"].GrossAmount == 2m && merged["2026-08"].GrossAmount == 3m &&
+            merged["2026-09"].GrossAmount == 40m && merged["2026-12"].GrossAmount == 50m && merged.Count == 4,
+        "Archiwum MyDR nie zachowuje starszych miesięcy albo nie zastępuje przeliczonego zakresu.");
 }
 
 static void TestStatusBanner()

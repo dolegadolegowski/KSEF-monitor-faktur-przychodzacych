@@ -94,6 +94,7 @@ internal sealed class App : System.Windows.Application
             null,
             Timeout.Infinite,
             executeOnlyOnce: false);
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
         if (UpdateInstaller.ConsumeFailureMarker(_log) is { } updateFailure)
             _mainWindow.ShowStatusMessage(new AppStatusMessage(updateFailure, StatusSeverity.Error));
         Dispatcher.BeginInvoke(
@@ -126,8 +127,19 @@ internal sealed class App : System.Windows.Application
         Dispatcher.BeginInvoke(() => _mainWindow?.ShowFromTray(), DispatcherPriority.Send);
     }
 
+    private void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+        _log?.Info("Aplikacja", "Wybudzono komputer. Przeliczono terminy synchronizacji.");
+        _synchronization?.RescheduleAfterSystemResume();
+        _myDrSynchronization?.RescheduleAfterSystemResume();
+        if (!Dispatcher.HasShutdownStarted)
+            Dispatcher.BeginInvoke(() => _mainWindow?.OnSystemResumed(), DispatcherPriority.Background);
+    }
+
     private void StopActivationListener()
     {
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _activationRegistration?.Unregister(null);
         _activationRegistration = null;
         _activationEvent = null;

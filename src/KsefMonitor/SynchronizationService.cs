@@ -140,6 +140,19 @@ internal sealed class SynchronizationService : IDisposable
         Schedule(due);
     }
 
+    // Po uśpieniu lub hibernacji timer nie liczy czasu snu, więc kolejne
+    // sprawdzenie mogłoby się opóźnić o wiele godzin. Planujemy je od nowa.
+    public void RescheduleAfterSystemResume()
+    {
+        if (IsDisposed || !IsConfigured || IsSynchronizing) return;
+        DateTimeOffset? planned;
+        lock (_scheduleGate) planned = _nextScheduledSyncUtc;
+        if (planned is null) return;
+        var due = planned.Value - DateTimeOffset.UtcNow;
+        // Chwila na zestawienie połączenia sieciowego po wybudzeniu.
+        Schedule(due < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : due);
+    }
+
     public IReadOnlyList<StoredInvoice> GetInvoicesSnapshot()
     {
         lock (_stateGate) return State.Invoices.Values.Select(invoice => invoice.Snapshot()).ToList();

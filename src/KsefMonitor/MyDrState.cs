@@ -117,6 +117,33 @@ internal sealed class MyDrState
     }
 }
 
+internal static class MyDrMonthArchive
+{
+    // Nowa migawka zastępuje przeliczony zakres, a starsze, wcześniej
+    // poprawnie obliczone miesiące zostają zachowane jako archiwum raportów.
+    public static Dictionary<string, MyDrMonthSummary> Merge(
+        IReadOnlyDictionary<string, MyDrMonthSummary> previous,
+        IReadOnlyDictionary<string, MyDrMonthSummary> computed,
+        DateOnly firstComputedMonth,
+        DateOnly oldestRetainedMonth)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(computed);
+        var result = new Dictionary<string, MyDrMonthSummary>(StringComparer.Ordinal);
+        var firstComputed = new DateOnly(firstComputedMonth.Year, firstComputedMonth.Month, 1);
+        var oldestRetained = new DateOnly(oldestRetainedMonth.Year, oldestRetainedMonth.Month, 1);
+        foreach (var (key, summary) in previous)
+        {
+            if (summary is null || !MyDrMonthKey.TryParse(key, out var year, out var month)) continue;
+            var first = new DateOnly(year, month, 1);
+            if (first >= firstComputed || first < oldestRetained) continue;
+            result[key] = summary.Snapshot();
+        }
+        foreach (var (key, summary) in computed) result[key] = summary.Snapshot();
+        return result;
+    }
+}
+
 internal sealed class MyDrMonthSummary
 {
     public int Year { get; set; }

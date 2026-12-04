@@ -14,7 +14,7 @@ namespace KsefMonitor;
 internal sealed class MyDrApiClient : IDisposable
 {
     private const int PageSize = 100;
-    private const int MaximumPages = 100;
+    private const int MaximumPages = 400;
     private static readonly TimeSpan DefaultMinimumRequestInterval = TimeSpan.FromMilliseconds(500);
     private static readonly Uri ProductionBaseUri = new("https://edm.mydr.pl/secure/ext_api/");
     private static readonly HashSet<string> SafeOAuthErrorCodes = new(StringComparer.Ordinal)
@@ -98,6 +98,27 @@ internal sealed class MyDrApiClient : IDisposable
         DateOnly toInclusive,
         CancellationToken cancellationToken)
     {
+        const int maximumListingAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await GetPrivateVisitsOnceAsync(fromInclusive, toInclusive, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MyDrApiException exception) when (exception.IsListingInconsistent && attempt < maximumListingAttempts)
+            {
+                await Task.Delay(ListingRetryDelay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal TimeSpan ListingRetryDelay { get; init; } = TimeSpan.FromSeconds(4);
+
+    private async Task<IReadOnlyList<MyDrVisit>> GetPrivateVisitsOnceAsync(
+        DateOnly fromInclusive,
+        DateOnly toInclusive,
+        CancellationToken cancellationToken)
+    {
         ThrowIfDisposed();
         if (toInclusive < fromInclusive)
             throw new ArgumentOutOfRangeException(nameof(toInclusive), "Data końcowa nie może być wcześniejsza od początkowej.");
@@ -121,7 +142,7 @@ internal sealed class MyDrApiClient : IDisposable
             if (page.Count is { } count)
             {
                 if (count < 0 || expectedCount is { } previousCount && previousCount != count)
-                    throw new MyDrApiException("MyDR zmienił liczbę wizyt podczas pobierania stron.");
+                    throw new MyDrApiException("MyDR zmienił liczbę wizyt podczas pobierania stron.") { IsTransient = true, IsListingInconsistent = true };
                 expectedCount = count;
             }
 
@@ -136,7 +157,7 @@ internal sealed class MyDrApiClient : IDisposable
                 // Weryfikacja daty zapobiega zapisaniu częściowo uszkodzonej migawki.
                 _ = visit.GetDate();
                 if (!visits.TryAdd(visit.Id, visit))
-                    throw new MyDrApiException("MyDR zwrócił tę samą wizytę na więcej niż jednej stronie.");
+                    throw new MyDrApiException("MyDR zwrócił tę samą wizytę na więcej niż jednej stronie.") { IsTransient = true, IsListingInconsistent = true };
             }
 
             if (IsLastPage(page, pageNumber))
@@ -354,7 +375,7 @@ internal sealed class MyDrApiClient : IDisposable
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
         {
-            throw new MyDrApiException("Nie udało się połączyć z MyDR. Sprawdź połączenie z internetem.");
+            throw new MyDrApiException("Nie udało się połączyć z MyDR. Sprawdź połączenie z internetem.") { IsTransient = true };
         }
     }
 
@@ -392,7 +413,10 @@ internal sealed class MyDrApiClient : IDisposable
         var message = isOAuthRequest
             ? CreateAuthenticationErrorMessage(statusCode, oauthErrorCode)
             : $"MyDR zwrócił błąd HTTP {(int)statusCode}.";
-        throw new MyDrApiException(message, statusCode, oauthErrorCode, retryAfter);
+        throw new MyDrApiException(message, statusCode, oauthErrorCode, retryAfter)
+        {
+            IsTransient = statusCode is HttpStatusCode.RequestTimeout || (int)statusCode >= 500
+        };
     }
 
     private static async Task<string?> ReadSafeOAuthErrorCodeAsync(
@@ -552,4 +576,11 @@ internal sealed class MyDrApiException : Exception
     public HttpStatusCode? StatusCode { get; }
     public string? OAuthErrorCode { get; }
     public TimeSpan? RetryAfter { get; }
+
+    // Błąd sieci, przekroczenie czasu albo 5xx — warto spróbować tego samego dnia.
+    public bool IsTransient { get; init; }
+
+    // Lista wizyt zmieniła się w trakcie stronicowania (rejestracja dodała lub
+    // anulowała wizytę). Ponowienie listy od pierwszej strony zwykle wystarcza.
+    public bool IsListingInconsistent { get; init; }
 }

@@ -151,7 +151,13 @@ internal sealed class StoredInvoice
     public DateTimeOffset? ViewedAtUtc { get; set; }
     public DateTimeOffset? NotifiedAtUtc { get; set; }
 
-    public bool IsNew => ViewedAtUtc is null;
+    // Oznaczenie NOWA obowiązuje wyłącznie w dniu (czasu polskiego), w którym
+    // aplikacja pierwszy raz zobaczyła fakturę, i znika wcześniej po otwarciu.
+    [JsonIgnore]
+    public bool IsNew => IsNewAt(DateTimeOffset.UtcNow);
+
+    public bool IsNewAt(DateTimeOffset utcNow) =>
+        ViewedAtUtc is null && NewInvoicePolicy.IsDiscoveredOnDay(DiscoveredAtUtc, utcNow);
 
     public void UpdateFrom(InvoiceMetadata metadata)
     {
@@ -222,6 +228,15 @@ internal sealed class StoredInvoice
             XmlDownloadFailureCount = 0;
             NextXmlDownloadAttemptUtc = null;
         }
+    }
+}
+
+internal static class NewInvoicePolicy
+{
+    public static bool IsDiscoveredOnDay(DateTimeOffset discoveredAtUtc, DateTimeOffset utcNow)
+    {
+        if (discoveredAtUtc == default) return false;
+        return MyDrDailySchedule.GetWarsawDate(discoveredAtUtc) == MyDrDailySchedule.GetWarsawDate(utcNow);
     }
 }
 

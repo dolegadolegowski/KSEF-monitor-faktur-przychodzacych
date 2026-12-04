@@ -20,6 +20,7 @@ internal static class AppPaths
 
     public static string SettingsFile => Path.Combine(Root, "settings.json");
     public static string WindowPlacementFile => Path.Combine(Root, "window.json");
+    public static string ReportSettingsFile => Path.Combine(Root, "report-settings.json");
     public static string StateFile => Path.Combine(Root, "invoices.dat");
     public static string TokenFile => Path.Combine(Root, "credential.dat");
     public static string DownloadRateFile => Path.Combine(Root, "download-rate.dat");
@@ -77,6 +78,32 @@ internal sealed class AppStore
             lock (_gate) AtomicWrite(AppPaths.WindowPlacementFile, JsonSerializer.SerializeToUtf8Bytes(placement, JsonOptions));
         }
         catch (Exception exception) { Log.Warning("Okno", "Nie zapisano pozycji okna.", exception); }
+    }
+
+    public ReportSettings LoadReportSettings()
+    {
+        try
+        {
+            lock (_gate)
+            {
+                if (!FileOrBackupExists(AppPaths.ReportSettingsFile)) return new ReportSettings();
+                var settings = ReadTextWithBackup(AppPaths.ReportSettingsFile, "ustawień raportów",
+                    json => JsonSerializer.Deserialize<ReportSettings>(json, JsonOptions) ?? new ReportSettings());
+                settings.NormalizeAfterLoad();
+                return settings;
+            }
+        }
+        catch (Exception exception)
+        {
+            Log.Warning("Raporty", "Nie odczytano ustawień raportów. Użyto ustawień domyślnych.", exception);
+            return new ReportSettings();
+        }
+    }
+
+    public void SaveReportSettings(ReportSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        lock (_gate) AtomicWrite(AppPaths.ReportSettingsFile, JsonSerializer.SerializeToUtf8Bytes(settings.Snapshot(), JsonOptions));
     }
 
     public string? ConsumeLoadWarning()
@@ -448,7 +475,44 @@ internal sealed class AppStore
         if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
     }
 
-    private static void AtomicWrite(string path, byte[] bytes)
+    // Antywirus, indeksowanie lub kopia zapasowa potrafią na chwilę zablokować
+    // plik tuż po starcie (np. po automatycznej aktualizacji). Krótkie ponowienia
+    // chronią przed utratą zapisu odnowionego tokena i przed pozornym brakiem danych.
+    private static readonly TimeSpan[] TransientIoRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(150), TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(900)
+    ];
+
+    internal static T WithTransientIoRetry<T>(Func<T> operation)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return operation();
+            }
+            catch (Exception exception) when (attempt < TransientIoRetryDelays.Length && IsTransientIoFailure(exception))
+            {
+                Thread.Sleep(TransientIoRetryDelays[attempt]);
+            }
+        }
+    }
+
+    private static void WithTransientIoRetry(Action operation) =>
+        WithTransientIoRetry(() =>
+        {
+            operation();
+            return true;
+        });
+
+    private static bool IsTransientIoFailure(Exception exception) =>
+        exception is UnauthorizedAccessException ||
+        exception is IOException and not FileNotFoundException and not DirectoryNotFoundException and not EndOfStreamException;
+
+    private static void AtomicWrite(string path, byte[] bytes) =>
+        WithTransientIoRetry(() => AtomicWriteCore(path, bytes));
+
+    private static void AtomicWriteCore(string path, byte[] bytes)
     {
         var temp = path + ".tmp";
         try
@@ -513,7 +577,7 @@ internal sealed class AppStore
     {
         try
         {
-            return deserialize(File.ReadAllText(path));
+            return deserialize(WithTransientIoRetry(() => File.ReadAllText(path)));
         }
         catch (Exception primaryException)
         {
@@ -563,7 +627,7 @@ internal sealed class AppStore
 
     private static T? ReadProtected<T>(string path, Func<byte[], T?> deserialize, string? protectionPurpose)
     {
-        var encrypted = File.ReadAllBytes(path);
+        var encrypted = WithTransientIoRetry(() => File.ReadAllBytes(path));
         var clear = protectionPurpose is null
             ? WindowsDataProtection.Unprotect(encrypted)
             : WindowsDataProtection.Unprotect(encrypted, protectionPurpose);
@@ -587,6 +651,10 @@ internal sealed class AppStore
     }
 
     private static bool FileOrBackupExists(string path) => File.Exists(path) || File.Exists(path + ".bak");
+
+    // Pozwala odróżnić brak konfiguracji od chwilowo nieczytelnego pliku.
+    public bool HasStoredToken() => FileOrBackupExists(AppPaths.TokenFile);
+    public bool HasStoredMyDrCredentials() => FileOrBackupExists(AppPaths.MyDrCredentialsFile);
 }
 
 internal static class WindowsDataProtection

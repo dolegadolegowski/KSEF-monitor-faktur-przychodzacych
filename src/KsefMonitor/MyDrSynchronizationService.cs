@@ -15,6 +15,12 @@ internal sealed class MyDrSynchronizationService : IDisposable
     private static readonly TimeSpan UnexpectedFailureRetryInterval = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan MaximumTimerDue = TimeSpan.FromDays(30);
     private const int CacheCheckpointServiceRequests = 25;
+    // Codzienna synchronizacja przelicza bieżący i trzy poprzednie miesiące.
+    // Starsze miesiące pozostają w archiwum podsumowań, więc raporty mogą
+    // pokazywać dłuższą historię bez ponownego, kosztownego odpytywania MyDR.
+    public const int ComputedMonthsBack = 3;
+    public const int ExtendedHistoryMonthsBack = 11;
+    public const int ArchivedMonthsRetention = 24;
     private readonly AppStore _store;
     private readonly ApplicationLog _log;
     private readonly SemaphoreSlim _syncGate = new(1, 1);
@@ -27,6 +33,15 @@ internal sealed class MyDrSynchronizationService : IDisposable
     private CancellationTokenSource _configurationChanged = new();
     private CancellationTokenSource? _activeSyncCancellation;
     private MyDrCredentials? _credentials;
+    private MyDrCredentials? _unsavedRotatedCredentials;
+    // Ponowienia automatycznej próby w tym samym dniu po chwilowym błędzie
+    // (brak sieci po wybudzeniu, 5xx, przekroczony czas). Bez nich nieudana
+    // próba o 00:05 zostawiała brak danych aż do następnego dnia.
+    private static readonly TimeSpan[] SameDayRetryDelays =
+        [TimeSpan.FromMinutes(15), TimeSpan.FromHours(1), TimeSpan.FromHours(3)];
+    private DateTimeOffset? _sameDayRetryAtUtc;
+    private int _sameDayRetryCount;
+    private DateOnly? _sameDayRetryDate;
     private readonly MyDrState _state;
     private Timer? _timer;
     private DateTimeOffset? _nextScheduledSyncUtc;
@@ -51,6 +66,16 @@ internal sealed class MyDrSynchronizationService : IDisposable
         var connectionId = _credentials is { IsConfigured: true }
             ? _credentials.ConnectionId
             : Guid.Empty;
+        // Plik poświadczeń istnieje, ale chwilowo nie dał się odczytać (blokada
+        // antywirusa, błąd DPAPI). Nie wolno wtedy kasować historii MyDR, jakby
+        // użytkownik usunął konfigurację — wystarczy pominąć tę sesję.
+        var credentialsUnreadable = _credentials is null && store.HasStoredMyDrCredentials();
+        if (credentialsUnreadable)
+        {
+            _state.LastError = "Nie udało się odczytać zapisanych danych MyDR. Uruchom aplikację ponownie; dane nie zostały usunięte.";
+            _log.Warning("MyDR", "Plik danych dostępowych MyDR istnieje, ale nie został odczytany. Pozostawiono historię bez zmian.");
+            return;
+        }
         var connectionChanged = _state.BindToConnection(connectionId);
         var schemaUpgraded = _state.UpgradeDoctorTurnoverSchema();
         // Brak poświadczeń zawsze czyści też historyczny .bak. W wersji 0.6
@@ -155,6 +180,11 @@ internal sealed class MyDrSynchronizationService : IDisposable
     private void ReloadConfigurationFromStore()
     {
         var loaded = _store.LoadMyDrCredentials();
+        if (loaded is null && _store.HasStoredMyDrCredentials())
+        {
+            _log.Warning("MyDR", "Nie odczytano zapisanych danych MyDR po zmianie ustawień. Zachowano bieżącą konfigurację.");
+            return;
+        }
         CancellationTokenSource? obsoleteConfiguration = null;
         lock (_configurationGate)
         {
@@ -179,7 +209,22 @@ internal sealed class MyDrSynchronizationService : IDisposable
     }
 
     public Task RefreshNowAsync(CancellationToken cancellationToken = default) =>
-        SynchronizeAsync(manual: true, cancellationToken);
+        SynchronizeAsync(manual: true, includeHistory: false, cancellationToken);
+
+    // Jednorazowe uzupełnienie historii dla raportów. Korzysta z cache wizyt,
+    // więc ponownie pobiera tylko te wizyty, których jeszcze nie przeliczono.
+    public Task RefreshHistoryAsync(CancellationToken cancellationToken = default) =>
+        SynchronizeAsync(manual: true, includeHistory: true, cancellationToken);
+
+    public IReadOnlyList<MyDrMonthSummary> GetAllMonthSummaries()
+    {
+        lock (_stateGate)
+            return _state.Months.Values
+                .OrderBy(summary => summary.Year)
+                .ThenBy(summary => summary.Month)
+                .Select(summary => summary.Snapshot())
+                .ToList();
+    }
 
     public Task CancelCurrentSynchronizationAsync()
     {
@@ -191,7 +236,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
         if (state is not long generation || !TryConsumeTimer(generation)) return;
         try
         {
-            await SynchronizeAsync(manual: false, _shutdownToken).ConfigureAwait(false);
+            bool sameDayRetry;
+            lock (_scheduleGate)
+                sameDayRetry = _sameDayRetryAtUtc is { } retryAt && retryAt <= DateTimeOffset.UtcNow.AddMinutes(1);
+            await SynchronizeAsync(manual: false, includeHistory: false, _shutdownToken, sameDayRetry).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
         {
@@ -205,7 +253,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
         }
     }
 
-    private async Task SynchronizeAsync(bool manual, CancellationToken cancellationToken)
+    private async Task SynchronizeAsync(bool manual, bool includeHistory, CancellationToken cancellationToken, bool sameDayRetry = false)
     {
         using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownToken);
         var operationToken = operationCancellation.Token;
@@ -259,7 +307,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             var today = MyDrDailySchedule.GetWarsawDate(DateTimeOffset.UtcNow);
             var alreadyChecked = WithCurrentState(configurationVersionAtStart, () =>
                 _state.LastCheckLocalDate == today, syncToken);
-            if (!manual && alreadyChecked)
+            if (!manual && alreadyChecked && !sameDayRetry)
             {
                 _log.Info("MyDR", "Dzisiejsze automatyczne sprawdzenie zostało już wykonane.");
                 return;
@@ -310,11 +358,16 @@ internal sealed class MyDrSynchronizationService : IDisposable
             await client.AuthenticateAsync(syncToken).ConfigureAwait(false);
 
             var currentMonth = new DateOnly(today.Year, today.Month, 1);
-            var firstVisibleMonth = currentMonth.AddMonths(-SynchronizationService.VisibleHistoryMonthsBack);
+            var monthsBack = includeHistory ? ExtendedHistoryMonthsBack : ComputedMonthsBack;
+            var firstVisibleMonth = currentMonth.AddMonths(-monthsBack);
             var lastVisibleDate = currentMonth.AddMonths(1).AddDays(-1);
             var allVisits = new Dictionary<long, MyDrVisit>();
             SetStatus($"Pobieranie obrotu MyDR: {firstVisibleMonth:MM.yyyy}–{lastVisibleDate:MM.yyyy}…");
-            var visits = await client.GetPrivateVisitsAsync(firstVisibleMonth, lastVisibleDate, syncToken)
+            // Wykonane wizyty nie mogą mieć daty z przyszłości. Pomijamy więc
+            // przyszłe rezerwacje bieżącego miesiąca: mniej stron i mniej zmian
+            // listy w trakcie stronicowania.
+            var listTo = today < lastVisibleDate ? today : lastVisibleDate;
+            var visits = await client.GetPrivateVisitsAsync(firstVisibleMonth, listTo, syncToken)
                 .ConfigureAwait(false);
             foreach (var visit in visits)
                 if (!allVisits.TryAdd(visit.Id, visit))
@@ -344,7 +397,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 var state = item.Visit.State?.Trim() ?? string.Empty;
                 MyDrCachedVisit cached;
                 oldCache.TryGetValue(item.Visit.Id, out var existing);
-                if (MyDrVisitCachePolicy.CanReuse(item.Visit, item.Date, existing, forceRefresh: manual))
+                // Ręczne odświeżenie przelicza kontrolnie tylko zwykły zakres.
+                // Uzupełnianie historii ma ograniczyć liczbę zapytań, dlatego
+                // korzysta z cache również dla ostatnich miesięcy.
+                if (MyDrVisitCachePolicy.CanReuse(item.Visit, item.Date, existing, forceRefresh: manual && !includeHistory))
                 {
                     cached = existing!.Snapshot();
                     serviceCacheHitCount++;
@@ -387,7 +443,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                     item.Date,
                     newCache[item.Visit.Id]))
                 .ToList();
-            for (var offset = 0; offset <= SynchronizationService.VisibleHistoryMonthsBack; offset++)
+            for (var offset = 0; offset <= monthsBack; offset++)
             {
                 var month = firstVisibleMonth.AddMonths(offset);
                 summaries[MyDrMonthKey.Create(month.Year, month.Month)] =
@@ -402,7 +458,8 @@ internal sealed class MyDrSynchronizationService : IDisposable
             {
                 var candidate = _state.Snapshot();
                 candidate.Visits = newCache;
-                candidate.Months = summaries;
+                candidate.Months = MyDrMonthArchive.Merge(candidate.Months, summaries, firstVisibleMonth,
+                    currentMonth.AddMonths(-(ArchivedMonthsRetention - 1)));
                 candidate.LastSuccessfulSyncUtc = completedAtUtc;
                 candidate.ApiBlockedUntilUtc = null;
                 candidate.LastError = string.Empty;
@@ -418,6 +475,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             }, syncToken);
             finalSnapshotCommitted = true;
 
+            ClearSameDayRetry();
             _log.Info("MyDR", $"Zakończono odświeżanie obrotu. Wizyty: {newCache.Count}; miesiące: {summaries.Count}; zapytania o usługi: {serviceRequestCount}; trafienia cache: {serviceCacheHitCount}.");
             SetStatus($"Obrót MyDR odświeżono o {DateTime.Now:HH:mm}.");
         }
@@ -444,6 +502,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             TryRecordError(configurationVersionAtStart, message);
             SetStatus(message, StatusSeverity.Error);
             if (manual) throw;
+            PlanSameDayRetry(exception);
         }
         finally
         {
@@ -458,6 +517,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 _syncGate.Release();
             }
 
+            TryPersistUnsavedRotatedCredentials();
             CompleteOperation();
             RaiseStateChanged();
             if (!IsDisposed) Start();
@@ -490,15 +550,48 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 ClientSecret = credentials.ClientSecret,
                 RefreshToken = rotatedRefreshToken
             };
-            if (!_store.TryReplaceMyDrCredentials(credentials.ConnectionId, updated))
+            bool replaced;
+            try
+            {
+                replaced = _store.TryReplaceMyDrCredentials(credentials.ConnectionId, updated);
+            }
+            catch (Exception exception) when (exception is System.IO.IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                // MyDR unieważnił już poprzedni Refresh Token. Zachowujemy nowy
+                // w pamięci, aby nie stracić dostępu, i ponawiamy zapis później.
+                _credentials = updated.Snapshot();
+                _unsavedRotatedCredentials = updated.Snapshot();
+                _log.Error("MyDR", "Nie zapisano odnowionego Refresh Tokena na dysku. Zapis zostanie ponowiony.", exception);
+                return updated;
+            }
+            if (!replaced)
             {
                 _log.Info("MyDR", "Pominięto zapis odnowionego Refresh Tokena, ponieważ ustawienia zostały zmienione.");
                 ReloadConfigurationFromStore();
                 throw new OperationCanceledException("Dane dostępowe MyDR zmieniły się podczas synchronizacji.", cancellationToken);
             }
             _credentials = updated.Snapshot();
+            _unsavedRotatedCredentials = null;
             _log.Info("MyDR", "Bezpiecznie zapisano odnowiony Refresh Token.");
             return updated;
+        }
+    }
+
+    private void TryPersistUnsavedRotatedCredentials()
+    {
+        lock (_configurationGate)
+        {
+            if (_unsavedRotatedCredentials is not { } pending) return;
+            try
+            {
+                if (_store.TryReplaceMyDrCredentials(pending.ConnectionId, pending))
+                    _log.Info("MyDR", "Zapisano wcześniej niezapisany Refresh Token.");
+                _unsavedRotatedCredentials = null;
+            }
+            catch (Exception exception)
+            {
+                _log.Error("MyDR", "Ponowny zapis odnowionego Refresh Tokena nie powiódł się.", exception);
+            }
         }
     }
 
@@ -612,8 +705,80 @@ internal sealed class MyDrSynchronizationService : IDisposable
     {
         DateOnly? lastCheck;
         lock (_stateGate) lastCheck = _state.LastCheckLocalDate;
-        var next = MyDrDailySchedule.GetNextCheckUtc(DateTimeOffset.UtcNow, lastCheck);
+        var now = DateTimeOffset.UtcNow;
+        var next = MyDrDailySchedule.GetNextCheckUtc(now, lastCheck);
+        lock (_scheduleGate)
+        {
+            if (_sameDayRetryDate is { } retryDate && retryDate != MyDrDailySchedule.GetWarsawDate(now))
+            {
+                _sameDayRetryAtUtc = null;
+                _sameDayRetryCount = 0;
+                _sameDayRetryDate = null;
+            }
+            if (_sameDayRetryAtUtc is { } retryAt && retryAt < next) next = retryAt;
+        }
         ScheduleAt(next);
+    }
+
+    // Po wybudzeniu komputera licznik System.Threading.Timer nie uwzględnia
+    // czasu uśpienia, więc zaplanowane sprawdzenie mogłoby wykonać się wiele
+    // godzin za późno. Przeliczamy termin od nowa według zegara ściennego.
+    public void RescheduleAfterSystemResume()
+    {
+        if (IsDisposed || !IsConfigured || IsSynchronizing) return;
+        DateTimeOffset? planned;
+        lock (_scheduleGate) planned = _nextScheduledSyncUtc;
+        if (planned is null) return;
+        var now = DateTimeOffset.UtcNow;
+        if (planned <= now) Schedule(TimeSpan.FromMinutes(1));
+        else ScheduleNextAutomaticCheck();
+    }
+
+    private void PlanSameDayRetry(Exception exception)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var today = MyDrDailySchedule.GetWarsawDate(now);
+        DateTimeOffset? retryAt = null;
+        if (exception is MyDrApiException { StatusCode: HttpStatusCode.TooManyRequests, RetryAfter: { } retryAfter } &&
+            retryAfter > TimeSpan.Zero)
+            retryAt = now + retryAfter + TimeSpan.FromMinutes(1);
+        else if (exception is MyDrApiException { IsTransient: true } or TimeoutException)
+        {
+            lock (_scheduleGate)
+            {
+                if (_sameDayRetryDate != today)
+                {
+                    _sameDayRetryDate = today;
+                    _sameDayRetryCount = 0;
+                }
+                if (_sameDayRetryCount < SameDayRetryDelays.Length)
+                    retryAt = now + SameDayRetryDelays[_sameDayRetryCount++];
+            }
+        }
+
+        lock (_scheduleGate)
+        {
+            if (retryAt is { } at && MyDrDailySchedule.GetWarsawDate(at) == today)
+            {
+                _sameDayRetryAtUtc = at;
+                _sameDayRetryDate = today;
+                _log.Info("MyDR", $"Zaplanowano ponowną próbę o {at.ToLocalTime():HH:mm}.");
+            }
+            else
+            {
+                _sameDayRetryAtUtc = null;
+            }
+        }
+    }
+
+    private void ClearSameDayRetry()
+    {
+        lock (_scheduleGate)
+        {
+            _sameDayRetryAtUtc = null;
+            _sameDayRetryCount = 0;
+            _sameDayRetryDate = null;
+        }
     }
 
     private void Schedule(TimeSpan due)
@@ -743,6 +908,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
         _shutdown.Cancel();
         CancelTimerWithoutNotification();
         lock (_configurationGate) _configurationChanged.Cancel();
+        TryPersistUnsavedRotatedCredentials();
 
         bool disposePrimitivesNow;
         lock (_lifecycleGate)
