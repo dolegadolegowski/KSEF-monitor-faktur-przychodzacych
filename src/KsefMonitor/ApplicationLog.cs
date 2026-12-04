@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace KsefMonitor;
 
@@ -41,8 +42,8 @@ internal sealed class ApplicationLog
             try
             {
                 var text = new StringBuilder();
-                if (File.Exists(_previousFilePath)) text.Append(File.ReadAllText(_previousFilePath, Encoding.UTF8));
-                if (File.Exists(_filePath)) text.Append(File.ReadAllText(_filePath, Encoding.UTF8));
+                if (File.Exists(_previousFilePath)) text.Append(ReadShared(_previousFilePath));
+                if (File.Exists(_filePath)) text.Append(ReadShared(_filePath));
                 if (text.Length == 0) return "Dziennik jest pusty.";
                 var safeText = SecretRedactor.Redact(text.ToString());
                 if (safeText.Length <= maximumCharacters) return safeText;
@@ -54,6 +55,14 @@ internal sealed class ApplicationLog
                 return "Nie udało się odczytać dziennika aplikacji.";
             }
         }
+    }
+
+    // Odczyt nie może kolidować z dopisywaniem przez drugi proces.
+    private static string ReadShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd();
     }
 
     private void Write(string level, string source, string message, Exception? exception)
@@ -68,19 +77,52 @@ internal sealed class ApplicationLog
             var entry = $"[{DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)}] [{level}] [{safeSource}] {safeMessage}{details}{Environment.NewLine}";
             var entryBytes = Encoding.UTF8.GetByteCount(entry);
 
+            var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(entry);
+
             lock (_gate)
             {
                 var directory = Path.GetDirectoryName(_filePath);
                 if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-                RotateIfNeeded(entryBytes);
-                using var stream = new FileStream(_filePath, FileMode.Append, FileAccess.Write, FileShare.Read);
-                using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                writer.Write(entry);
+                try
+                {
+                    RotateIfNeeded(entryBytes);
+                }
+                catch
+                {
+                    // Drugi proces (np. pomocnik aktualizacji) może mieć dziennik
+                    // otwarty. Nieudana rotacja nie może zgubić bieżącego wpisu.
+                }
+                AppendWithRetry(bytes);
             }
         }
         catch
         {
             // Dziennik jest funkcją diagnostyczną i nie może wywołać kolejnego błędu.
+        }
+    }
+
+    // Aplikacja i pomocnik aktualizacji piszą do tego samego pliku. Wspólny
+    // dostęp do zapisu i krótkie ponowienia chronią przed utratą wpisów
+    // potrzebnych do diagnozy aktualizacji. Jeden Write na wpis zachowuje
+    // całe linie także przy dopisywaniu z dwóch procesów.
+    private void AppendWithRetry(byte[] bytes)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(
+                    _filePath,
+                    FileMode.Append,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete);
+                stream.Write(bytes, 0, bytes.Length);
+                return;
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(20);
+            }
         }
     }
 

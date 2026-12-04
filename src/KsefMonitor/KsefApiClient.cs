@@ -120,6 +120,15 @@ internal sealed class KsefApiClient : IDisposable
         };
         if (checkpoint.From != from || checkpoint.PageOffset < 0 || checkpoint.RangeFrom < checkpoint.WindowFrom)
             throw new KsefApiException("Niepoprawny punkt wznowienia synchronizacji KSeF.");
+        // Otwarte okno zapisane dawno temu (np. aplikacja wyłączona na wiele
+        // tygodni) przekroczyłoby limit zakresu dat KSeF i blokowało każdą
+        // synchronizację. Zamykamy je; duplikaty usuwa słownik numerów KSeF.
+        if (checkpoint.WindowTo is null && !checkpoint.Complete &&
+            checkpoint.RangeFrom.AddMonths(MetadataQueryWindowMonths) < DateTimeOffset.UtcNow)
+        {
+            checkpoint.WindowTo = checkpoint.RangeFrom.AddMonths(MetadataQueryWindowMonths);
+            checkpoint.PageOffset = 0;
+        }
         // Kursor i odebrane strony są zapisywane razem. HWM nie jest zatwierdzany
         // aż do pobrania całego zakresu, również po restarcie i limicie godzinowym.
         for (var guard = 0; !checkpoint.Complete && guard < 1000; guard++)
@@ -782,4 +791,8 @@ internal sealed class KsefApiException : Exception
     public TimeSpan? RetryAfter { get; }
     public IReadOnlyList<int> ErrorCodes { get; } = Array.Empty<int>();
     public bool HasErrorCode(int code) => ErrorCodes.Contains(code);
+
+    // Limit naliczony lokalnie przez aplikację, a nie odpowiedź serwera KSeF.
+    // Nie może blokować pobierania treści faktur ani udawać przerwy od KSeF.
+    public bool IsLocalLimit { get; init; }
 }
