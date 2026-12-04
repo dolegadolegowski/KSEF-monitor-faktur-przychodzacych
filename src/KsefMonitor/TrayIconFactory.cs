@@ -13,16 +13,38 @@ internal static class TrayIconFactory
 {
     private const string ResourceName = "KsefMonitor.Assets.KSeFMonitor.ico";
 
-    public static Icon Create()
+    public static Icon Create() => Create(new Size(32, 32));
+
+    // Ikona w zasobniku ma 16–24 px zależnie od DPI. Wybranie gotowej klatki
+    // z pliku .ico daje ostry napis zamiast pomniejszonej klatki 32 px.
+    public static Icon CreateTrayIcon() => Create(System.Windows.Forms.SystemInformation.SmallIconSize);
+
+    public static Icon Create(Size size)
     {
         using var stream = typeof(TrayIconFactory).Assembly.GetManifestResourceStream(ResourceName);
         if (stream is null) return CreateFallback();
-        using var embedded = new Icon(stream, new Size(32, 32));
+        using var embedded = new Icon(stream, size);
         return (Icon)embedded.Clone();
     }
 
     public static ImageSource CreateImageSource()
     {
+        // Ramka z dekodera .ico zachowuje wszystkie rozmiary, więc WPF sam
+        // wybiera właściwą klatkę dla paska tytułu i paska zadań.
+        try
+        {
+            using var stream = typeof(TrayIconFactory).Assembly.GetManifestResourceStream(ResourceName);
+            if (stream is not null)
+            {
+                var decoder = new IconBitmapDecoder(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                if (decoder.Frames.Count > 0) return decoder.Frames[0];
+            }
+        }
+        catch (Exception exception) when (exception is NotSupportedException or System.IO.IOException or System.IO.FileFormatException or ArgumentException)
+        {
+            // Uszkodzony zasób nie może blokować otwarcia okna — używamy ikony zapasowej.
+        }
+
         using var icon = Create();
         return CreateImageSource(icon);
     }

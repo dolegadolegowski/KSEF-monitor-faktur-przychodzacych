@@ -25,7 +25,6 @@ internal sealed class InvoiceDetailsWindow : Window, IDisposable
     private const double A4Width = 794;
     private const double A4Height = 1123;
     private static readonly CultureInfo PolishCulture = CultureInfo.GetCultureInfo("pl-PL");
-    private static readonly string[] LineSeparators = ["\r\n", "\n", "\r"];
     private static readonly Brush Ink = new SolidColorBrush(Color.FromRgb(29, 39, 52));
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(92, 103, 116));
     private static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(20, 73, 122));
@@ -140,6 +139,9 @@ internal sealed class InvoiceDetailsWindow : Window, IDisposable
     private async Task LoadInvoiceAsync()
     {
         if (_isLoading || _isClosed) return;
+        // Token pobieramy przed pierwszym await: po zamknięciu okna Dispose()
+        // zwalnia CTS, a odczyt jego właściwości Token rzuciłby wtedy wyjątek.
+        var cancellation = _loadCancellation.Token;
         _isLoading = true;
         _tabs.Items.Clear();
         _tabs.Items.Add(new TabItem
@@ -157,7 +159,9 @@ internal sealed class InvoiceDetailsWindow : Window, IDisposable
         {
             if (string.IsNullOrWhiteSpace(_invoice.Xml))
             {
-                var refreshed = await _loadInvoice(_invoice.KsefNumber, _loadCancellation.Token).ConfigureAwait(true);
+                var refreshed = await _loadInvoice(_invoice.KsefNumber, cancellation).ConfigureAwait(true);
+                // Okno mogło zostać zamknięte, gdy pobieranie właśnie się kończyło.
+                if (_isClosed) return;
                 if (refreshed is not null) _invoice = refreshed;
             }
 
@@ -168,10 +172,10 @@ internal sealed class InvoiceDetailsWindow : Window, IDisposable
             }
             else
             {
-                document = await Task.Run(() => InvoiceXmlReader.Parse(_invoice.Xml), _loadCancellation.Token).ConfigureAwait(true);
+                document = await Task.Run(() => InvoiceXmlReader.Parse(_invoice.Xml), cancellation).ConfigureAwait(true);
             }
         }
-        catch (OperationCanceledException) when (_isClosed || _loadCancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (_isClosed || cancellation.IsCancellationRequested)
         {
             return;
         }
@@ -1099,21 +1103,6 @@ internal sealed class InvoiceDetailsWindow : Window, IDisposable
         document is not null && document.Summary.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
             ? value
             : fallback;
-
-    private double EstimateFirstPageHeaderExtraHeight(InvoiceDocument? document)
-    {
-        static int WrappedLines(string value) => string.IsNullOrWhiteSpace(value)
-            ? 0
-            : value.Split(LineSeparators, StringSplitOptions.None)
-                .Sum(part => Math.Max(1, (int)Math.Ceiling(part.Length / 42d)));
-
-        var sellerLines = WrappedLines(GetSummary(document, "Sprzedawca", _invoice.SellerName))
-                          + WrappedLines(GetSummary(document, "Adres sprzedawcy"));
-        var buyerLines = WrappedLines(GetSummary(document, "Nabywca", _invoice.BuyerName))
-                         + WrappedLines(GetSummary(document, "Adres nabywcy"));
-        var additionalLines = Math.Max(0, Math.Max(sellerLines, buyerLines) - 4);
-        return additionalLines * 14d;
-    }
 
     private static string FormatDate(DateTimeOffset? value) =>
         value?.ToLocalTime().ToString("dd.MM.yyyy HH:mm", PolishCulture) ?? string.Empty;

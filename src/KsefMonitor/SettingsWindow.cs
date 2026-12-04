@@ -22,6 +22,7 @@ internal sealed class SettingsWindow : Window
     private readonly PasswordBox _token = new();
     private readonly CheckBox _notifications = new();
     private readonly TextBlock _status = new();
+    private readonly TextBlock _tokenStatus = new();
     private readonly TextBox _logText = new();
     private readonly TextBlock _logStatus = new();
     private readonly Button _testButton = new();
@@ -55,6 +56,10 @@ internal sealed class SettingsWindow : Window
     private bool _isClosing;
     private string _savedKsefEdits = string.Empty;
     private string _savedMyDrEdits = string.Empty;
+    private StoredTokenState _storedTokenState;
+    // Ustawiane tuż przed zamknięciem aplikacji (np. aktualizacja). Wtedy
+    // pytanie o niezapisane zmiany zablokowałoby wyjście i przerwało instalację.
+    private bool _exitingApplication;
 
     public SettingsWindow(
         AppStore store,
@@ -90,7 +95,7 @@ internal sealed class SettingsWindow : Window
         Loaded += async (_, _) => await CheckUpdatesOnOpenAsync().ConfigureAwait(true);
         Closing += (_, e) =>
         {
-            if ((KsefEdits() != _savedKsefEdits || MyDrEdits() != _savedMyDrEdits) &&
+            if (!_exitingApplication && HasUnsavedEdits() &&
                 System.Windows.MessageBox.Show(this,
                     "Masz niezapisane zmiany. Zamknąć ustawienia i je odrzucić?",
                     "Niezapisane ustawienia", MessageBoxButton.YesNo, MessageBoxImage.Question,
@@ -108,6 +113,12 @@ internal sealed class SettingsWindow : Window
     }
 
     public bool ConfigurationChanged { get; private set; }
+
+    /// <summary>
+    /// Wywoływane przy zamykaniu całej aplikacji. Okno nie pyta wtedy
+    /// o niezapisane zmiany, bo komunikat zatrzymałby wyjście (np. przed aktualizacją).
+    /// </summary>
+    public void PrepareForApplicationExit() => _exitingApplication = true;
 
     private TabControl BuildContent()
     {
@@ -173,17 +184,15 @@ internal sealed class SettingsWindow : Window
         Grid.SetColumn(_token, 1);
         form.Children.Add(_token);
 
-        var tokenHint = new TextBlock
-        {
-            Text = "Pozostaw puste, aby zachować już zapisany token. Sekret jest chroniony przez Windows DPAPI.",
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = Brushes.DimGray,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 14)
-        };
-        Grid.SetRow(tokenHint, 2);
-        Grid.SetColumn(tokenHint, 1);
-        form.Children.Add(tokenHint);
+        // Pole tokena jest zawsze puste (sekret nie wraca do okna), więc stan
+        // zapisu pokazujemy osobno — po aktualizacji widać, że token nie zginął.
+        _tokenStatus.TextWrapping = TextWrapping.Wrap;
+        _tokenStatus.FontSize = 12;
+        _tokenStatus.Margin = new Thickness(0, 0, 0, 14);
+        Grid.SetRow(_tokenStatus, 2);
+        Grid.SetColumn(_tokenStatus, 1);
+        form.Children.Add(_tokenStatus);
+        _nip.TextChanged += (_, _) => ShowTokenStatus();
 
         _notifications.Content = "Pokazuj powiadomienia o nowych fakturach";
         _notifications.Margin = new Thickness(0, 0, 0, 18);
@@ -319,7 +328,7 @@ internal sealed class SettingsWindow : Window
         actions.Children.Add(_myDrSaveButton);
 
         _myDrRefreshButton.Content = "Odśwież teraz";
-        _myDrRefreshButton.ToolTip = "Pełne przeliczenie czterech miesięcy. Może wykonać po jednym zapytaniu o usługi dla każdej rozliczonej wizyty.";
+        _myDrRefreshButton.ToolTip = "Pełne przeliczenie bieżącego i trzech poprzednich miesięcy. Starszą historię obrotu pobierzesz w zakładce Raporty. Może wykonać po jednym zapytaniu o usługi dla każdej rozliczonej wizyty.";
         _myDrRefreshButton.Padding = new Thickness(14, 7, 14, 7);
         _myDrRefreshButton.Margin = new Thickness(0, 0, 10, 8);
         _myDrRefreshButton.Click += async (_, _) => await RefreshMyDrNowAsync().ConfigureAwait(true);
@@ -434,6 +443,8 @@ internal sealed class SettingsWindow : Window
             FontSize = 12,
             Margin = new Thickness(0, 16, 0, 0)
         });
+
+        panel.Children.Add(BuildDataFolderNote());
         Grid.SetRow(panel, 1);
         root.Children.Add(panel);
 
@@ -460,6 +471,63 @@ internal sealed class SettingsWindow : Window
         root.Children.Add(actions);
         ApplyUpdateStatus(_updates.GetSnapshot());
         return root;
+    }
+
+    private Border BuildDataFolderNote()
+    {
+        var content = new StackPanel();
+        content.Children.Add(new TextBlock
+        {
+            Text = "Dane i aktualizacje",
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = $"NIP, token KSeF i dane dostępowe MyDR są zapisane w postaci zaszyfrowanej (Windows DPAPI) w folderze {AppPaths.Root}. " +
+                   "Automatyczne aktualizacje wymieniają tylko plik aplikacji i nie zmieniają tego folderu, więc po aktualizacji nie trzeba ich wprowadzać ponownie. " +
+                   "Zaszyfrowane dane da się odczytać tylko na tym koncie Windows.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Foreground = Brushes.DimGray
+        });
+        var open = new Button
+        {
+            Content = "Otwórz folder danych",
+            Padding = new Thickness(14, 6, 14, 6),
+            Margin = new Thickness(0, 10, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+        open.Click += (_, _) => OpenDataFolder();
+        content.Children.Add(open);
+
+        return new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(245, 247, 250)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(218, 223, 230)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(14),
+            Margin = new Thickness(0, 18, 0, 0),
+            Child = content
+        };
+    }
+
+    private void OpenDataFolder()
+    {
+        try
+        {
+            AppPaths.EnsureCreated();
+            // ArgumentList poprawnie cytuje ścieżkę ze spacją („KSeF Monitor”).
+            var startInfo = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+            startInfo.ArgumentList.Add(AppPaths.Root);
+            using var process = Process.Start(startInfo);
+        }
+        catch (Exception exception)
+        {
+            _store.Log.Warning("Ustawienia", "Nie udało się otworzyć folderu danych aplikacji.", exception);
+            System.Windows.MessageBox.Show(this, $"Nie udało się otworzyć folderu danych.\n\n{AppPaths.Root}", "KSeF Monitor", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private async Task CheckUpdatesOnOpenAsync()
@@ -491,14 +559,30 @@ internal sealed class SettingsWindow : Window
     {
         var snapshot = _updates.GetSnapshot();
         if (snapshot.AvailableRelease is not { } release) return;
-        if (System.Windows.MessageBox.Show(
-                $"Zainstalować KSeF Monitor v{release.Version}?\n\nAplikacja zamknie się i uruchomi ponownie.",
-                "Aktualizacja KSeF Monitor",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Information) != MessageBoxResult.Yes) return;
+        if (HasUnsavedEdits())
+        {
+            // Aktualizacja zamyka aplikację — bez tego pytania świeżo wpisany
+            // token lub dane MyDR przepadłyby i trzeba by je wprowadzać ponownie.
+            var choice = System.Windows.MessageBox.Show(
+                this,
+                "Masz niezapisane zmiany w ustawieniach.\n\nTak – zapisz je i zainstaluj aktualizację.\nNie – odrzuć zmiany i zainstaluj aktualizację.\nAnuluj – wróć do ustawień.",
+                "Niezapisane ustawienia",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Question,
+                MessageBoxResult.Cancel);
+            if (choice == MessageBoxResult.Cancel) return;
+            if (choice == MessageBoxResult.Yes && !TrySaveAllEdits()) return;
+        }
+        else if (System.Windows.MessageBox.Show(
+                     this,
+                     $"Zainstalować KSeF Monitor v{release.Version}?\n\nAplikacja zamknie się i uruchomi ponownie. Zapisany NIP, token KSeF i dane MyDR zostaną zachowane.",
+                     "Aktualizacja KSeF Monitor",
+                     MessageBoxButton.YesNo,
+                     MessageBoxImage.Information) != MessageBoxResult.Yes) return;
         try
         {
             await _updates.PrepareAndLaunchUpdateAsync().ConfigureAwait(true);
+            _exitingApplication = true;
             ((App)System.Windows.Application.Current).ExitApplication();
         }
         catch (AppUpdateException exception)
@@ -529,6 +613,39 @@ internal sealed class SettingsWindow : Window
         {
             if (!_isClosing) ApplyUpdateStatus(_updates.GetSnapshot());
         }
+    }
+
+    private bool TrySaveAllEdits()
+    {
+        if (KsefEdits() != _savedKsefEdits && !TrySaveKsefSettings())
+        {
+            System.Windows.MessageBox.Show(this, "Nie udało się zapisać ustawień KSeF. Popraw je w zakładce KSeF i spróbuj ponownie.",
+                "Aktualizacja KSeF Monitor", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        if (MyDrEdits() != _savedMyDrEdits)
+        {
+            bool saved;
+            try
+            {
+                saved = TrySaveMyDrSettings(restartScheduler: true, out _);
+            }
+            catch (Exception exception)
+            {
+                _store.Log.Error("Ustawienia MyDR", "Nie udało się zapisać danych dostępowych MyDR przed aktualizacją.", exception);
+                saved = false;
+            }
+
+            if (!saved)
+            {
+                System.Windows.MessageBox.Show(this, "Nie udało się zapisać danych MyDR. Sprawdź komunikat w zakładce MyDR i spróbuj ponownie.",
+                    "Aktualizacja KSeF Monitor", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void OnUpdateStateChanged(object? sender, EventArgs e)
@@ -669,9 +786,38 @@ internal sealed class SettingsWindow : Window
         _originalNip = NipValidator.Normalize(settings.Nip);
         _nip.Text = settings.Nip;
         _notifications.IsChecked = settings.NotificationsEnabled;
+        RefreshStoredTokenState();
 
         if (_requiresProductionToken)
             SetStatus("Poprzedni token pochodził z TEST/DEMO. Wprowadź nowy token produkcyjny.", isError: true);
+    }
+
+    private void RefreshStoredTokenState()
+    {
+        // Sam token nie jest przechowywany w oknie — sprawdzamy tylko, czy da się go odczytać.
+        if (!string.IsNullOrWhiteSpace(_store.LoadToken())) _storedTokenState = StoredTokenState.Readable;
+        else if (_store.HasStoredToken()) _storedTokenState = StoredTokenState.Unreadable;
+        else _storedTokenState = StoredTokenState.Missing;
+        ShowTokenStatus();
+    }
+
+    private void ShowTokenStatus()
+    {
+        var nipChanged = !string.Equals(NipValidator.Normalize(_nip.Text), _originalNip, StringComparison.Ordinal);
+        (string text, Brush color) = _storedTokenState switch
+        {
+            _ when _requiresProductionToken && _storedTokenState != StoredTokenState.Missing =>
+                ("Zapisany token pochodzi z TEST/DEMO i nie będzie używany. Wprowadź token produkcyjny.", Brushes.Firebrick),
+            StoredTokenState.Readable when nipChanged =>
+                ("Zmieniono NIP — wprowadź token właściwy dla nowego NIP-u. Zapisany token zostanie zastąpiony.", Brushes.DarkGoldenrod),
+            StoredTokenState.Readable =>
+                ("Token zapisany (zaszyfrowany przez Windows DPAPI) — pozostaw pole puste, aby go zachować. Aktualizacje aplikacji go nie usuwają.", Brushes.SeaGreen),
+            StoredTokenState.Unreadable =>
+                ("Zapisany token nie dał się teraz odczytać. Pozostaw pole puste i spróbuj ponownie później albo wprowadź token jeszcze raz.", Brushes.Firebrick),
+            _ => ("Brak zapisanego tokena — wprowadź token KSeF. Zostanie zapisany w postaci zaszyfrowanej.", Brushes.DimGray)
+        };
+        _tokenStatus.Text = text;
+        _tokenStatus.Foreground = color;
     }
 
     private void LoadMyDrSettings()
@@ -906,8 +1052,7 @@ internal sealed class SettingsWindow : Window
         {
             var status = _myDr.GetStatusSnapshot();
             _myDrCancelButton.IsEnabled = status.IsSynchronizing;
-            _myDrCredentialsStatus.Text = status.IsConfigured ? "Zapisane" : "Nie skonfigurowano";
-            _myDrCredentialsStatus.Foreground = status.IsConfigured ? Brushes.SeaGreen : Brushes.DimGray;
+            ShowMyDrCredentialsStatus(status.IsConfigured);
             _myDrLastAttempt.Text = FormatMyDrDate(status.LastAttemptUtc, "Jeszcze nie wykonywano");
             _myDrLastSuccess.Text = FormatMyDrDate(status.LastSuccessfulSyncUtc, "Jeszcze nie zakończono powodzeniem");
             _myDrNextAttempt.Text = status.IsSynchronizing ? "Synchronizacja trwa…" : FormatMyDrDate(status.NextScheduledSyncUtc, "Nie zaplanowano");
@@ -923,9 +1068,29 @@ internal sealed class SettingsWindow : Window
             if (!_myDrStatusReadFailed)
                 _store.Log.Error("Ustawienia MyDR", "Nie udało się odczytać stanu synchronizacji MyDR.", exception);
             _myDrStatusReadFailed = true;
-            _myDrCredentialsStatus.Text = _savedMyDrConnectionId == Guid.Empty ? "Nie skonfigurowano" : "Zapisane";
+            ShowMyDrCredentialsStatus(_savedMyDrConnectionId != Guid.Empty);
             _myDrLastError.Text = "Nie udało się odczytać stanu synchronizacji.";
             _myDrLastError.Foreground = Brushes.Firebrick;
+        }
+    }
+
+    private void ShowMyDrCredentialsStatus(bool configured)
+    {
+        if (configured)
+        {
+            _myDrCredentialsStatus.Text = "Zapisane (zaszyfrowane) — pozostaw pola Client secret i Refresh token puste, aby je zachować.";
+            _myDrCredentialsStatus.Foreground = Brushes.SeaGreen;
+        }
+        else if (_store.HasStoredMyDrCredentials())
+        {
+            // Plik istnieje, ale nie dał się odczytać — to nie to samo co brak konfiguracji.
+            _myDrCredentialsStatus.Text = "Zapisane dane nie dały się odczytać. Uruchom aplikację ponownie; jeśli to nie pomoże, wprowadź je jeszcze raz.";
+            _myDrCredentialsStatus.Foreground = Brushes.Firebrick;
+        }
+        else
+        {
+            _myDrCredentialsStatus.Text = "Nie skonfigurowano";
+            _myDrCredentialsStatus.Foreground = Brushes.DimGray;
         }
     }
 
@@ -936,13 +1101,14 @@ internal sealed class SettingsWindow : Window
         return local.ToString("dd.MM.yyyy HH:mm", CultureInfo.GetCultureInfo("pl-PL")) + " (czas polski)";
     }
 
+    // Tylko do testu połączenia — zapis korzysta z TrySaveKsefSettings, który zachowuje pozostałe ustawienia.
     private AppSettings ReadSettings() => new()
     {
         Nip = NipValidator.Normalize(_nip.Text),
         NotificationsEnabled = _notifications.IsChecked == true
     };
 
-    private string? Validate(bool requireEnteredToken)
+    private string? Validate()
     {
         if (!NipValidator.IsValid(_nip.Text)) return "Wprowadź poprawny polski NIP wraz z cyfrą kontrolną.";
         if (_requiresProductionToken && string.IsNullOrWhiteSpace(_token.Password))
@@ -950,21 +1116,29 @@ internal sealed class SettingsWindow : Window
         if (!string.Equals(NipValidator.Normalize(_nip.Text), _originalNip, StringComparison.Ordinal) &&
             string.IsNullOrWhiteSpace(_token.Password))
             return "Po zmianie NIP-u wprowadź token właściwy dla nowego kontekstu KSeF.";
-        if (requireEnteredToken && string.IsNullOrWhiteSpace(_token.Password) && string.IsNullOrWhiteSpace(_store.LoadToken()))
+        // Istniejący plik tokena wystarcza do zapisu: chwilowy błąd odczytu
+        // (np. blokada antywirusa) nie może wymuszać ponownego wpisania tokena.
+        if (string.IsNullOrWhiteSpace(_token.Password) && !_store.HasStoredToken())
             return "Wprowadź token KSeF.";
         return null;
     }
 
     private async System.Threading.Tasks.Task TestConnectionAsync()
     {
-        var validation = Validate(requireEnteredToken: true);
+        var validation = Validate();
         if (validation is not null)
         {
             SetStatus(validation, isError: true);
             return;
         }
 
-        var token = string.IsNullOrWhiteSpace(_token.Password) ? _store.LoadToken()! : _token.Password;
+        var token = string.IsNullOrWhiteSpace(_token.Password) ? _store.LoadToken() : _token.Password;
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            RefreshStoredTokenState();
+            SetStatus("Nie udało się odczytać zapisanego tokena KSeF. Spróbuj ponownie za chwilę albo wprowadź token jeszcze raz.", isError: true);
+            return;
+        }
         SetBusy(true);
         SetStatus("Sprawdzanie uwierzytelnienia…", isError: false);
         _store.Log.Info("Ustawienia", "Rozpoczęto sprawdzanie połączenia z KSeF.");
@@ -1012,31 +1186,53 @@ internal sealed class SettingsWindow : Window
 
     private void SaveAndClose()
     {
-        var validation = Validate(requireEnteredToken: true);
+        if (!TrySaveKsefSettings()) return;
+        if (MyDrEdits() != _savedMyDrEdits)
+        {
+            SetStatus("KSeF zapisano. W zakładce MyDR nadal są niezapisane zmiany.", isError: false);
+            return;
+        }
+        DialogResult = true;
+    }
+
+    private bool TrySaveKsefSettings()
+    {
+        var validation = Validate();
         if (validation is not null)
         {
             SetStatus(validation, isError: true);
-            return;
+            return false;
         }
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(_token.Password)) _store.SaveToken(_token.Password);
-            _store.SaveSettings(ReadSettings());
+            var enteredToken = _token.Password;
+            if (!string.IsNullOrWhiteSpace(enteredToken)) _store.SaveToken(enteredToken);
+            // Wczytujemy bieżące ustawienia i zmieniamy tylko pola z tej zakładki,
+            // aby zapis KSeF nie kasował innych zapisanych opcji.
+            var settings = _store.LoadSettings();
+            settings.Nip = NipValidator.Normalize(_nip.Text);
+            settings.NotificationsEnabled = _notifications.IsChecked == true;
+            _store.SaveSettings(settings);
+            _originalNip = settings.Nip;
+            if (!string.IsNullOrWhiteSpace(enteredToken))
+            {
+                // Nowy token jest już produkcyjny; pole czyścimy, by sekret nie został w oknie.
+                _requiresProductionToken = false;
+                _token.Clear();
+            }
+            RefreshStoredTokenState();
             _savedKsefEdits = KsefEdits();
             _store.Log.Info("Ustawienia", "Zapisano ustawienia aplikacji.");
             ConfigurationChanged = true;
-            if (MyDrEdits() != _savedMyDrEdits)
-            {
-                SetStatus("KSeF zapisano. W zakładce MyDR nadal są niezapisane zmiany.", isError: false);
-                return;
-            }
-            DialogResult = true;
+            SetStatus("Ustawienia KSeF zostały zapisane.", isError: false);
+            return true;
         }
         catch (Exception exception)
         {
             _store.Log.Error("Ustawienia", "Nie udało się zapisać ustawień aplikacji.", exception);
             SetStatus(UserFacingErrors.ForSettingsSave(exception), isError: true);
+            return false;
         }
     }
 
@@ -1045,6 +1241,8 @@ internal sealed class SettingsWindow : Window
         _testButton.IsEnabled = !busy;
         _saveButton.IsEnabled = !busy;
     }
+
+    private bool HasUnsavedEdits() => KsefEdits() != _savedKsefEdits || MyDrEdits() != _savedMyDrEdits;
 
     private string KsefEdits() => $"{_nip.Text}\n{_notifications.IsChecked}\n{_token.Password}";
     private string MyDrEdits() => $"{_myDrClientId.Text}\n{_myDrClientSecret.Password}\n{_myDrRefreshToken.Password}";
@@ -1115,5 +1313,12 @@ internal sealed class SettingsWindow : Window
         Grid.SetRow(value, row);
         Grid.SetColumn(value, 1);
         form.Children.Add(value);
+    }
+
+    private enum StoredTokenState
+    {
+        Missing,
+        Readable,
+        Unreadable
     }
 }
