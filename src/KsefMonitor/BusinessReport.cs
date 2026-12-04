@@ -67,26 +67,30 @@ internal sealed class SellerClassifier
 
     // Sam rdzeń „DEZYNFEKC*” wysyłałby firmy sprzątające i DDD („Usługi
     // Sprzątające i Dezynfekcyjne”) do materiałów, bo ta lista jest sprawdzana
-    // przed usługami — tu tylko środki i preparaty.
+    // przed usługami — tu tylko środki, preparaty i artykuły (także w
+    // dopełniaczu: „Hurtownia Środków Dezynfekcyjnych”).
     private static readonly string[] MedicalKeywords =
     [
         "FARMAC*", "APTEK*", "HURTOWNIA MEDYCZN*", "*MEDICAL*", "*PHARMA*", "LABORATORI*", "DIAGNOSTYK*", "SPRZET MEDYCZN*",
         "MATERIALY MEDYCZN*", "ARTYKULY MEDYCZN*", "WYROBY MEDYCZN*", "ZAOPATRZENIE MEDYCZN*", "MATERIALY STOMATOLOGICZN*",
-        "MATERIALY OPATRUNKOW*", "OPATRUNK*", "SRODKI DEZYNFEKC*", "PREPARATY DEZYNFEKC*"
+        "MATERIALY OPATRUNKOW*", "OPATRUNK*", "SRODKI DEZYNFEKC*", "SRODKOW DEZYNFEKC*", "PREPARATY DEZYNFEKC*",
+        "PREPARATOW DEZYNFEKC*", "ARTYKULY DEZYNFEKC*", "ARTYKULOW DEZYNFEKC*"
     ];
 
     // Usługi obce typowe dla przychodni. Bez ogólnych słów w rodzaju „OCHRONA”
     // czy „CENTRUM”, które często występują w nazwach podmiotów leczniczych.
     // Frazy wielowyrazowe nie obsługują „*” w środku, więc nazwy firm w
     // dopełniaczu („Ośrodek Medycyny Pracy”, „Firma Utrzymania Czystości”)
-    // wymieniamy jawnie.
+    // wymieniamy jawnie. Dezynfekcję jako usługę rozpoznajemy tylko po
+    // rzeczowniku („Dezynfekcja Pro”) lub „usługach dezynfekcyjnych” — sam
+    // rdzeń zabrałby materiałom dostawców środków o innej odmianie nazwy.
     private static readonly string[] ServicesKeywords =
     [
         "BIURO RACHUNKOW*", "RACHUNKOW*", "KSIEGOW*", "BIURO KSIEGOW*", "DORADZTWO PODATKOW*", "DORADCA PODATKOW*",
         "KANCELARI*", "RADCA PRAWN*", "ADWOKA*", "SPRZATA*", "UTRZYMANIE CZYSTOSCI", "UTRZYMANIA CZYSTOSCI",
-        "UTRZYMANIU CZYSTOSCI", "PRALNI*", "UTYLIZAC*", "ODPADOW*", "ODPADY", "STERYLIZAC*", "DEZYNFEKC*", "DEZYNSEKC*",
-        "DERATYZAC*", "INFORMATYCZN*", "OPROGRAMOWANI*", "SOFTWARE", "HOSTING*", "SERWIS*", "MARKETING*",
-        "REKLAM*", "KURIER*", "POCZTA POLSKA", "INPOST", "DHL", "DPD", "SZKOLENI*", "BHP", "MEDYCYNA PRACY",
+        "UTRZYMANIU CZYSTOSCI", "PRALNI*", "UTYLIZAC*", "ODPADOW*", "ODPADY", "STERYLIZAC*", "DEZYNFEKCJA", "DEZYNFEKCJI",
+        "DEZYNFEKCJE", "USLUGI DEZYNFEKC*", "USLUG DEZYNFEKC*", "DEZYNSEKC*", "DERATYZAC*", "INFORMATYCZN*",
+        "OPROGRAMOWANI*", "SOFTWARE", "HOSTING*", "SERWIS*", "MARKETING*", "REKLAM*", "KURIER*", "POCZTA POLSKA", "INPOST", "DHL", "DPD", "SZKOLENI*", "BHP", "MEDYCYNA PRACY",
         "MEDYCYNY PRACY", "MEDYCYNIE PRACY", "TLUMACZ*"
     ];
 

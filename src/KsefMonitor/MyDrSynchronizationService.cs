@@ -94,6 +94,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
     // zakończenie synchronizacji to wciąż mniej niż 60 s pomocnika aktualizacji.
     private static readonly TimeSpan ShutdownOAuthExchangeWait = MyDrApiClient.OAuthExchangeTimeout + TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ShutdownSynchronizationWait = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan HigherCostConfirmationTimeout = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan UnreadableStateRetryInterval = TimeSpan.FromMinutes(30);
     private Timer? _timer;
     private DateTimeOffset? _nextScheduledSyncUtc;
@@ -361,19 +362,21 @@ internal sealed class MyDrSynchronizationService : IDisposable
     // Jednorazowe uzupełnienie historii dla raportów (maks. 6 miesięcy). Listuje
     // wyłącznie brakujące miesiące; gdy niczego nie brakuje, nie wysyła żadnego
     // zapytania (nawet logowania). Zwraca liczbę przeliczonych miesięcy.
-    // confirmHigherCost(szacunek, dokładny koszt): wywoływane z wątku
-    // synchronizacji, gdy po liście wizyt koszt wyraźnie przekracza szacunek
-    // potwierdzony przez użytkownika; false = przerwij przed zapytaniami o usługi.
+    // confirmHigherCost(szacunek, dokładny koszt, token): wywoływane poza
+    // wątkiem UI, gdy po liście wizyt koszt wyraźnie przekracza szacunek
+    // potwierdzony przez użytkownika; false = przerwij przed zapytaniami o
+    // usługi. Token anuluje się przy przerwaniu, zamknięciu aplikacji albo po
+    // HigherCostConfirmationTimeout — pytanie musi się wtedy samo zamknąć.
     public Task<int> RefreshHistoryAsync(
         CancellationToken cancellationToken = default,
-        Func<int, int, bool>? confirmHigherCost = null) =>
+        Func<int, int, CancellationToken, Task<bool>>? confirmHigherCost = null) =>
         SynchronizeAsync(MyDrSyncMode.HistoryFill, cancellationToken, confirmHigherCost: confirmHigherCost);
 
     // Kontrolne, pełne przeliczenie WYŁĄCZNIE bieżącego miesiąca (z pominięciem
     // cache, poza wizytami archiwalnymi). Tylko na wyraźne żądanie użytkownika.
     public Task RecomputeCurrentMonthAsync(
         CancellationToken cancellationToken = default,
-        Func<int, int, bool>? confirmHigherCost = null) =>
+        Func<int, int, CancellationToken, Task<bool>>? confirmHigherCost = null) =>
         SynchronizeAsync(MyDrSyncMode.RecomputeCurrentMonth, cancellationToken, confirmHigherCost: confirmHigherCost);
 
     public IReadOnlyList<MyDrMonthSummary> GetAllMonthSummaries()
@@ -540,11 +543,35 @@ internal sealed class MyDrSynchronizationService : IDisposable
         }
     }
 
+    // Pytanie trzyma _syncGate, więc nie może wisieć bez końca (okno ukryte
+    // w zasobniku blokowałoby codzienną synchronizację). Brak odpowiedzi w
+    // limicie czasu = odmowa; przerwanie przez użytkownika lub zamknięcie
+    // aplikacji kończy operację zwykłym anulowaniem.
+    private static async Task<bool> AskHigherCostAsync(
+        Func<int, int, CancellationToken, Task<bool>> confirmHigherCost,
+        int estimatedRequests,
+        int exactRequests,
+        CancellationToken syncToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(syncToken);
+        timeout.CancelAfter(HigherCostConfirmationTimeout);
+        try
+        {
+            return await confirmHigherCost(estimatedRequests, exactRequests, timeout.Token)
+                .WaitAsync(timeout.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!syncToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
     private async Task<int> SynchronizeAsync(
         MyDrSyncMode mode,
         CancellationToken cancellationToken,
         bool sameDayRetry = false,
-        Func<int, int, bool>? confirmHigherCost = null)
+        Func<int, int, CancellationToken, Task<bool>>? confirmHigherCost = null)
     {
         var manual = mode != MyDrSyncMode.Automatic;
         using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownToken);
@@ -783,7 +810,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 var exactRequests = Math.Max(0, usageAfterListing - usageAtStart) + requiredServiceRequests;
                 if (plan.ServicesPredictable && confirmHigherCost is not null &&
                     MyDrRequestEstimator.ExceedsConfirmedEstimate(estimatedRequests, exactRequests) &&
-                    !confirmHigherCost(estimatedRequests, exactRequests))
+                    !await AskHigherCostAsync(confirmHigherCost, estimatedRequests, exactRequests, syncToken).ConfigureAwait(false))
                     throw new MyDrRequestBudgetException(
                         MyDrRequestBudget.HigherCostDeclinedMessage(exactRequests), isAutomaticStop: false);
             }

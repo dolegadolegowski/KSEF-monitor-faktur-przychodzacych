@@ -776,30 +776,16 @@ internal sealed class ReportsView : UserControl
         _historyResultDate = DateOnly.FromDateTime(DateTime.Now);
     }
 
-    // Wywoływane z wątku synchronizacji, gdy po liście wizyt koszt wyraźnie
+    // Wywoływane poza wątkiem UI, gdy po liście wizyt koszt wyraźnie
     // przekracza potwierdzony szacunek (średnia z archiwum bywa zaniżona).
-    private bool ConfirmHigherHistoryCost(int estimatedRequests, int exactRequests)
-    {
-        try
-        {
-            return Dispatcher.Invoke(() =>
-            {
-                var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
-                return MessageBox.Show(
-                    owner,
-                    MyDrRequestBudget.HigherCostQuestion(estimatedRequests, exactRequests, _myDr.GetRequestUsage()),
-                    "Uzupełnianie historii MyDR",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning,
-                    MessageBoxResult.No) == MessageBoxResult.Yes;
-            });
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or OperationCanceledException)
-        {
-            // Aplikacja się zamyka: bez zgody nie kontynuujemy.
-            return false;
-        }
-    }
+    // Okno schowane w zasobniku = odmowa, aby pytanie nie czekało niewidoczne.
+    private Task<bool> ConfirmHigherHistoryCost(int estimatedRequests, int exactRequests, CancellationToken cancellationToken) =>
+        MyDrCostQuestion.AskAsync(
+            Dispatcher,
+            () => Window.GetWindow(this) ?? Application.Current?.MainWindow,
+            MyDrRequestBudget.HigherCostQuestion(estimatedRequests, exactRequests, _myDr.GetRequestUsage()),
+            "Uzupełnianie historii MyDR",
+            cancellationToken);
 
     private void ExportCsv()
     {

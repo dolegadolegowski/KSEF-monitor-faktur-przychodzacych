@@ -18,10 +18,14 @@ internal static class SellerKeywordSmokeTests
             "Odmienione nazwy usług (medycyna pracy, utrzymanie czystości) nie trafiają do usług zewnętrznych.");
         require(Category("Usługi Sprzątające i Dezynfekcyjne Sp. z o.o.") == CostCategory.Services &&
                 Category("Usługi Dezynsekcji, Deratyzacji i Dezynfekcji") == CostCategory.Services &&
-                Category("Dezynfekcja Pro s.c.") == CostCategory.Services,
+                Category("Dezynfekcja Pro s.c.") == CostCategory.Services &&
+                Category("Usługi Dezynfekcyjne Jan Kos") == CostCategory.Services,
             "Firma sprzątająca lub DDD trafia do materiałów medycznych zamiast do usług zewnętrznych.");
         require(Category("Środki Dezynfekcyjne Hurt Sp. z o.o.") == CostCategory.Medical &&
-                Category("Preparaty Dezynfekcyjne Medisept") == CostCategory.Medical,
+                Category("Preparaty Dezynfekcyjne Medisept") == CostCategory.Medical &&
+                Category("Hurtownia Środków Dezynfekcyjnych Sp. z o.o.") == CostCategory.Medical &&
+                Category("Artykuły Dezynfekcyjne XYZ") == CostCategory.Medical &&
+                Category("Preparatów Dezynfekcyjnych Hurt") == CostCategory.Medical,
             "Dostawca środków dezynfekcyjnych nie trafia do materiałów medycznych.");
     }
 }

@@ -1039,28 +1039,15 @@ internal sealed class SettingsWindow : Window
         return true;
     }
 
-    // Wywoływane z wątku synchronizacji, gdy po liście wizyt koszt wyraźnie
+    // Wywoływane poza wątkiem UI, gdy po liście wizyt koszt wyraźnie
     // przekracza potwierdzony szacunek. Pytanie pokazujemy w wątku okna.
-    private bool ConfirmHigherMyDrCost(int estimatedRequests, int exactRequests)
-    {
-        try
-        {
-            return Dispatcher.Invoke(() =>
-                !_isClosing &&
-                MessageBox.Show(
-                    this,
-                    MyDrRequestBudget.HigherCostQuestion(estimatedRequests, exactRequests, _myDr.GetRequestUsage()),
-                    "Przelicz bieżący miesiąc od nowa",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning,
-                    MessageBoxResult.No) == MessageBoxResult.Yes);
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or OperationCanceledException)
-        {
-            // Okno zamknięte albo aplikacja się zamyka: bez zgody nie kontynuujemy.
-            return false;
-        }
-    }
+    private Task<bool> ConfirmHigherMyDrCost(int estimatedRequests, int exactRequests, CancellationToken cancellationToken) =>
+        MyDrCostQuestion.AskAsync(
+            Dispatcher,
+            () => _isClosing ? null : this,
+            MyDrRequestBudget.HigherCostQuestion(estimatedRequests, exactRequests, _myDr.GetRequestUsage()),
+            "Przelicz bieżący miesiąc od nowa",
+            cancellationToken);
 
     // alreadySavedChanged != null: ustawienia zapisano już przed potwierdzeniem
     // (wartość mówi, czy coś się zmieniło), więc nie zapisujemy ich ponownie.
@@ -1457,5 +1444,78 @@ internal sealed class SettingsWindow : Window
         Missing,
         Readable,
         Unreadable
+    }
+}
+
+// Pytanie Tak/Nie o wyższy koszt MyDR. Synchronizacja czeka na odpowiedź,
+// trzymając blokadę, więc w odróżnieniu od MessageBox okno musi dać się
+// zamknąć z kodu: przy przerwaniu, limicie czasu i zamykaniu aplikacji.
+internal static class MyDrCostQuestion
+{
+    // Wywoływane z dowolnego wątku. Każdy problem z oknem = odmowa: bez
+    // wyraźnej zgody nie wysyłamy dodatkowych zapytań.
+    public static Task<bool> AskAsync(
+        Dispatcher dispatcher,
+        Func<Window?> ownerProvider,
+        string question,
+        string title,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested || dispatcher.HasShutdownStarted) return Task.FromResult(false);
+        try
+        {
+            return dispatcher.InvokeAsync(() => Show(ownerProvider(), question, title, cancellationToken)).Task;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or OperationCanceledException)
+        {
+            return Task.FromResult(false);
+        }
+    }
+
+    private static bool Show(Window? owner, string question, string title, CancellationToken cancellationToken)
+    {
+        // Okno ukryte w zasobniku: pytanie byłoby niewidoczne i blokowałoby
+        // MyDR do limitu czasu, więc od razu traktujemy je jak odmowę.
+        if (cancellationToken.IsCancellationRequested || owner is null || !owner.IsVisible) return false;
+
+        var accepted = false;
+        var closed = false;
+        var minimized = owner.WindowState == WindowState.Minimized;
+        var dialog = new Window
+        {
+            Title = title,
+            Width = 520,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            // Okno podrzędne zminimalizowanego rodzica byłoby schowane razem
+            // z nim — wtedy pokazujemy pytanie samodzielnie, z paskiem zadań.
+            Owner = minimized ? null : owner,
+            WindowStartupLocation = minimized ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = minimized
+        };
+        var yes = new Button { Content = "Tak", MinWidth = 90, Padding = new Thickness(12, 4, 12, 4), Margin = new Thickness(0, 0, 8, 0) };
+        var no = new Button { Content = "Nie", MinWidth = 90, Padding = new Thickness(12, 4, 12, 4), IsDefault = true, IsCancel = true };
+        yes.Click += (_, _) =>
+        {
+            accepted = true;
+            dialog.Close();
+        };
+        no.Click += (_, _) => dialog.Close();
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(yes);
+        buttons.Children.Add(no);
+        var content = new StackPanel { Margin = new Thickness(20) };
+        content.Children.Add(new TextBlock { Text = question, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16) });
+        content.Children.Add(buttons);
+        dialog.Content = content;
+        dialog.Loaded += (_, _) => no.Focus();
+        dialog.Closed += (_, _) => closed = true;
+
+        using var registration = cancellationToken.Register(() => dialog.Dispatcher.InvokeAsync(() =>
+        {
+            if (!closed) dialog.Close();
+        }));
+        dialog.ShowDialog();
+        return accepted && !cancellationToken.IsCancellationRequested;
     }
 }
