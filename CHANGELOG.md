@@ -2,20 +2,27 @@
 
 ## 0.9.1
 
-- Raporty rozpoznają usługi zewnętrzne (biuro rachunkowe, kancelaria, utylizacja odpadów, sprzątanie, kurierzy, informatyka i inne), które wcześniej trafiały do pozostałych kosztów.
-- Hurtownie i dostawcy materiałów medycznych, opatrunków oraz środków dezynfekcyjnych trafiają do kategorii `Materiały medyczne`.
-- Obrót MyDR w nagłówku, podziale na lekarzy i powiadomieniach jest zawsze w polskim formacie kwot (`24 310,00 PLN`), niezależnie od ustawień regionalnych Windows.
-- Znacznie mniej zapytań do API MyDR (bezpłatny pakiet: mniej niż 5000 miesięcznie): przy ok. 550 wizytach miesięcznie zużycie spada z ok. 6 500–9 000 do ok. 900–1 300 zapytań.
-- Codzienna i ręczna synchronizacja MyDR przeliczają tylko bieżący i poprzedni miesiąc; starsze miesiące pozostają zamrożone w archiwum i nie są kasowane ani zerowane.
-- `Odśwież teraz` jest przyrostowe (korzysta z cache). Pełne, kontrolne przeliczenie to osobna, potwierdzana akcja `Przelicz bieżący miesiąc od nowa`, obejmująca wyłącznie bieżący miesiąc i pokazująca szacowany koszt.
-- Uzupełnianie historii MyDR w Raportach obejmuje najwyżej 6 miesięcy i pobiera tylko brakujące miesiące; gdy historia jest kompletna, przycisk znika i nie jest wysyłane żadne zapytanie. Okno potwierdzenia pokazuje szacowany koszt i bieżące zużycie.
-- Usługi wizyt archiwalnych nie są pobierane ponownie, a przejście rozliczonej wizyty (`Zakończona`/`Zamknięta`) do `Zamknięta` lub `Archiwalna` w zamkniętych miesiącach korzysta z zapisanej kwoty. Wyjście ze stanów `Do rozliczenia`/`Oczekuje na płatność` zawsze pobiera usługi ponownie, aby korekta przy rozliczeniu nie została zamrożona w archiwum.
-- Miesiąc policzony ostatni raz przed swoim końcem (np. aplikacja nie działała przez cały kolejny miesiąc) jest traktowany jako niepełny i może zostać uzupełniony z Raportów.
-- Uzupełnianie historii i przeliczenie bieżącego miesiąca nie zmieniają statusu `Ostatni sukces`/`Ostatni błąd` synchronizacji dziennej (np. nie ukrywają informacji o wstrzymanym pobieraniu).
-- Lista wizyt MyDR jest pobierana stronami po 500 (z bezpiecznym powrotem do 100 tylko przy jednoznacznym odrzuceniu rozmiaru i tylko do końca dnia); zmiana listy w trakcie stronicowania powoduje ponowienie w tym samym rozmiarze. Automatyczna synchronizacja listuje wizyty do wczoraj i ponawia niespójną listę najwyżej raz.
-- Licznik zapytań MyDR w bieżącym miesiącu (`mydr-usage.json`) widoczny w ustawieniach i w Raportach; automatyczna synchronizacja zatrzymuje się przy 4500, a ręczne operacje odmawiają powyżej 4800 zapytań. Chwilowo nieczytelny plik licznika nie jest zerowany — zapytania do MyDR czekają na jego poprawny odczyt.
-- `Przelicz bieżący miesiąc od nowa` najpierw zapisuje zmienione dane MyDR, więc szacowany koszt dotyczy konta, na którym przeliczenie się wykona.
-- Access Token MyDR jest przechowywany tylko w pamięci i używany ponownie przez kolejne operacje w czasie ważności, więc Refresh Token jest wymieniany rzadziej.
+### Wygląd i Raporty
+
+- Nagłówek z wyborem miesiąca, sumą faktur, obrotem MyDR i przyciskiem odświeżania jest częścią zakładki `Faktury`. Zakładka `Raporty` ma własny wybór miesiąca (strzałki, kliknięcie wykresu, Alt+strzałki), który nie zmienia miesiąca listy faktur.
+- Raporty pokazują 3 albo 6 ostatnich miesięcy, licząc od bieżącego. Zapisany wcześniej okres 12 miesięcy zmienia się na 6.
+- W wykresie przychodów i kosztów koszty są pokazane w stosie według kategorii — Lekarze, Materiały medyczne, Lokal i media (prąd, gaz, wynajem, czynsz…), Usługi zewnętrzne, Pozostałe — oraz jako osobny, kreskowany segment `Koszty własne`. Przychód pozostaje osobnym zielonym słupkiem, a dochód linią.
+- Wspólna paleta przyjazna dla daltonistów w wykresie, legendzie i karcie `Struktura kosztów`. Kliknięcie elementu legendy (także z klawiatury) ukrywa lub pokazuje segment kosztów, a skala się przelicza. Podpowiedź miesiąca pokazuje przychód, koszty każdej kategorii, koszty razem i dochód.
+- Nowa karta `Koszty własne (spoza KSeF)` do dodawania, edycji i usuwania kosztów nieobecnych w fakturach KSeF (ZUS i składki, podatki, wynagrodzenia, leasing i raty, inne) — jednorazowych albo powtarzanych co miesiąc, z opcjonalnym miesiącem końcowym. Usuwanie kosztu powtarzanego pozwala zakończyć go od wybranego miesiąca albo usunąć wszystkie wystąpienia.
+- Koszty własne są wliczane do kosztów, dochodu, marży, podsumowań okresu i eksportu CSV (osobne kolumny dla każdego rodzaju i suma). Są zapisywane w `manual-costs.json` z kopią zapasową, więc aktualizacje ich nie usuwają; uszkodzony plik jest odkładany jako kopia, a nie nadpisywany.
+- Kwoty kosztów własnych można wpisywać jako `1 800,50`, `1800.50`, `1.800` albo `2.500 zł`; niejednoznaczny zapis typu `12,300` jest odrzucany z podpowiedzią.
+- Automatycznie rozpoznawane są usługi zewnętrzne (biuro rachunkowe, kancelaria, utylizacja odpadów, sprzątanie, dezynfekcja, dezynsekcja i deratyzacja jako usługa, medycyna pracy, kurierzy, informatyka i inne) oraz dostawcy materiałów medycznych, opatrunków i środków dezynfekcyjnych.
+- Obrót MyDR w nagłówku, podziale na lekarzy i powiadomieniach jest zawsze w polskim formacie kwot (`24 310,00 PLN`).
+
+### Mniej zapytań do MyDR
+
+- Przy ok. 550 wizytach miesięcznie zużycie API MyDR spada szacunkowo z ok. 6 500–9 000 do ok. 900–1 300 zapytań miesięcznie (bezpłatny pakiet: mniej niż 5000).
+- Codzienna i ręczna synchronizacja przeliczają tylko bieżący i poprzedni miesiąc; starsze miesiące pozostają w archiwum i nie są kasowane ani zerowane. Miesiąc policzony ostatni raz przed swoim końcem jest traktowany jako niepełny i można go uzupełnić z Raportów.
+- `Odśwież teraz` jest przyrostowe. Pełne przeliczenie to osobna, potwierdzana akcja `Przelicz bieżący miesiąc od nowa`, obejmująca tylko bieżący miesiąc i pokazująca szacowany koszt.
+- Uzupełnianie historii MyDR obejmuje najwyżej 6 miesięcy i tylko brakujące miesiące; gdy historia jest kompletna, przycisk znika i nie jest wysyłane żadne zapytanie. Gdy po pobraniu listy wizyt dokładny koszt wyraźnie przekracza potwierdzony szacunek, aplikacja pyta ponownie.
+- Usługi wizyt archiwalnych nie są pobierane ponownie, a rozliczone wizyty z zamkniętych miesięcy przy zmianie stanu korzystają z zapisanej kwoty.
+- Lista wizyt jest pobierana stronami po 500 (z bezpiecznym powrotem do 100); automatyczna synchronizacja listuje wizyty do wczoraj. Access Token jest używany ponownie w czasie ważności (tylko w pamięci), więc Refresh Token jest wymieniany rzadziej.
+- Licznik zapytań MyDR w bieżącym miesiącu (`mydr-usage.json`) jest widoczny w ustawieniach i w Raportach. Automatyczna synchronizacja zatrzymuje się przy 4500 zapytań, a ręczne operacje odmawiają powyżej 4800. Gdy pliku licznika nie da się odczytać albo zapisać, zapytania czekają, aby licznik nigdy nie był zaniżony.
 
 ## 0.9.0
 
