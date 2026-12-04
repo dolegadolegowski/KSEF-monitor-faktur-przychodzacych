@@ -5,6 +5,14 @@
 - Raporty rozpoznają usługi zewnętrzne (biuro rachunkowe, kancelaria, utylizacja odpadów, sprzątanie, kurierzy, informatyka i inne), które wcześniej trafiały do pozostałych kosztów.
 - Hurtownie i dostawcy materiałów medycznych, opatrunków oraz środków dezynfekcyjnych trafiają do kategorii `Materiały medyczne`.
 - Obrót MyDR w nagłówku, podziale na lekarzy i powiadomieniach jest zawsze w polskim formacie kwot (`24 310,00 PLN`), niezależnie od ustawień regionalnych Windows.
+- Znacznie mniej zapytań do API MyDR (bezpłatny pakiet: mniej niż 5000 miesięcznie): przy ok. 550 wizytach miesięcznie zużycie spada z ok. 6 500–9 000 do ok. 900–1 300 zapytań.
+- Codzienna i ręczna synchronizacja MyDR przeliczają tylko bieżący i poprzedni miesiąc; starsze miesiące pozostają zamrożone w archiwum i nie są kasowane ani zerowane.
+- `Odśwież teraz` jest przyrostowe (korzysta z cache). Pełne, kontrolne przeliczenie to osobna, potwierdzana akcja `Przelicz bieżący miesiąc od nowa`, obejmująca wyłącznie bieżący miesiąc i pokazująca szacowany koszt.
+- Uzupełnianie historii MyDR w Raportach obejmuje najwyżej 6 miesięcy i pobiera tylko brakujące miesiące; gdy historia jest kompletna, przycisk znika i nie jest wysyłane żadne zapytanie. Okno potwierdzenia pokazuje szacowany koszt i bieżące zużycie.
+- Usługi wizyt archiwalnych nie są pobierane ponownie, a przejście między stanami wykonanymi (np. `Zakończona` → `Archiwalna`) w zamkniętych miesiącach korzysta z zapisanej kwoty.
+- Lista wizyt MyDR jest pobierana stronami po 500 (z bezpiecznym powrotem do 100); automatyczna synchronizacja listuje wizyty do wczoraj i ponawia niespójną listę najwyżej raz.
+- Licznik zapytań MyDR w bieżącym miesiącu (`mydr-usage.json`) widoczny w ustawieniach i w Raportach; automatyczna synchronizacja zatrzymuje się przy 4500, a ręczne operacje odmawiają powyżej 4800 zapytań.
+- Access Token MyDR jest przechowywany tylko w pamięci i używany ponownie przez kolejne operacje w czasie ważności, więc Refresh Token jest wymieniany rzadziej.
 
 ## 0.9.0
 

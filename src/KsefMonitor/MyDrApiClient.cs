@@ -13,7 +13,13 @@ namespace KsefMonitor;
 
 internal sealed class MyDrApiClient : IDisposable
 {
-    private const int PageSize = 100;
+    // Większa strona listy wizyt = mniej zapytań z miesięcznego limitu MyDR.
+    // Dokumentacja nie podaje maksimum; jeśli serwer po cichu przytnie stronę,
+    // count/next/last_page nadal prowadzą przez wszystkie strony, a odrzucenie
+    // rozmiaru (400/404, niespójna paginacja) przełącza na dawne 100.
+    public const int PreferredPageSize = 500;
+    public const int LegacyPageSize = 100;
+    public const int DefaultMaximumListingAttempts = 3;
     private const int MaximumPages = 400;
     private static readonly TimeSpan DefaultMinimumRequestInterval = TimeSpan.FromMilliseconds(500);
     internal static readonly TimeSpan OAuthExchangeTimeout = TimeSpan.FromSeconds(30);
@@ -38,6 +44,10 @@ internal sealed class MyDrApiClient : IDisposable
 
     private readonly HttpClient _http;
     private readonly Action<string>? _rotatedRefreshTokenHandler;
+    // Wywoływane tuż przed wysłaniem KAŻDEGO żądania HTTP (OAuth, strony listy,
+    // usługi, powtórzenia po 401). Licznik miesięcznego limitu może tu przerwać
+    // operację wyjątkiem, zanim żądanie opuści komputer.
+    private readonly Action? _beforeRequest;
     private readonly SemaphoreSlim _authGate = new(1, 1);
     private readonly SemaphoreSlim _requestPacingGate = new(1, 1);
     private readonly object _tokenStateLock = new();
@@ -51,12 +61,15 @@ internal sealed class MyDrApiClient : IDisposable
     private string? _pendingRotatedRefreshToken;
     private int _oauthExchangeInFlight;
     private bool _disposed;
+    private int _listingPageSize = PreferredPageSize;
 
     public MyDrApiClient(
         MyDrCredentials credentials,
         HttpMessageHandler? handler = null,
         Action<string>? rotatedRefreshTokenHandler = null,
-        TimeSpan? minimumRequestInterval = null)
+        TimeSpan? minimumRequestInterval = null,
+        MyDrAccessTokenLease? reusableAccessToken = null,
+        Action? beforeRequest = null)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         credentials.NormalizeAfterLoad();
@@ -65,6 +78,14 @@ internal sealed class MyDrApiClient : IDisposable
         _clientSecret = credentials.ClientSecret;
         _refreshToken = credentials.RefreshToken;
         _rotatedRefreshTokenHandler = rotatedRefreshTokenHandler;
+        _beforeRequest = beforeRequest;
+        // Ważny token z poprzedniej operacji: logowanie (wymiana Refresh Tokena)
+        // nastąpi leniwie dopiero po jego wygaśnięciu albo odpowiedzi 401.
+        if (reusableAccessToken is not null)
+        {
+            _accessToken = reusableAccessToken.AccessToken;
+            _accessTokenValidUntilUtc = reusableAccessToken.ValidUntilUtc;
+        }
         _minimumRequestInterval = minimumRequestInterval ?? DefaultMinimumRequestInterval;
         if (_minimumRequestInterval < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(minimumRequestInterval));
@@ -95,17 +116,44 @@ internal sealed class MyDrApiClient : IDisposable
 
     public string? TakeRotatedRefreshToken() => Interlocked.Exchange(ref _pendingRotatedRefreshToken, null);
 
+    // Rozmiar strony listy wizyt. Po odrzuceniu dużej strony klient przechodzi
+    // na LegacyPageSize; usługa zapamiętuje to dla kolejnych operacji.
+    public int ListingPageSize
+    {
+        get => Volatile.Read(ref _listingPageSize);
+        init => _listingPageSize = value is >= 1 and <= PreferredPageSize ? value : PreferredPageSize;
+    }
+
+    // Aktualny Access Token (tylko w pamięci), gdy nadal jest ważny.
+    public MyDrAccessTokenLease? ExportAccessToken()
+    {
+        if (_disposed) return null;
+        lock (_tokenStateLock)
+            return string.IsNullOrWhiteSpace(_accessToken) || _accessTokenValidUntilUtc <= DateTimeOffset.UtcNow
+                ? null
+                : new MyDrAccessTokenLease(_accessToken, _accessTokenValidUntilUtc);
+    }
+
     public async Task<IReadOnlyList<MyDrVisit>> GetPrivateVisitsAsync(
         DateOnly fromInclusive,
         DateOnly toInclusive,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int maximumListingAttempts = DefaultMaximumListingAttempts)
     {
-        const int maximumListingAttempts = 3;
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximumListingAttempts, 1);
         for (var attempt = 1; ; attempt++)
         {
+            var pageSize = ListingPageSize;
             try
             {
-                return await GetPrivateVisitsOnceAsync(fromInclusive, toInclusive, cancellationToken).ConfigureAwait(false);
+                return await GetPrivateVisitsOnceAsync(fromInclusive, toInclusive, pageSize, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MyDrApiException exception) when (pageSize > LegacyPageSize && IsPageSizeRejection(exception))
+            {
+                // Jednorazowe przejście na sprawdzony rozmiar strony; nie zużywa
+                // limitu prób, bo kolejna próba nie może już tu wrócić.
+                Volatile.Write(ref _listingPageSize, LegacyPageSize);
+                attempt--;
             }
             catch (MyDrApiException exception) when (exception.IsListingInconsistent && attempt < maximumListingAttempts)
             {
@@ -114,11 +162,16 @@ internal sealed class MyDrApiClient : IDisposable
         }
     }
 
+    private static bool IsPageSizeRejection(MyDrApiException exception) =>
+        exception.IsPaginationMismatch ||
+        exception.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound;
+
     internal TimeSpan ListingRetryDelay { get; init; } = TimeSpan.FromSeconds(4);
 
     private async Task<IReadOnlyList<MyDrVisit>> GetPrivateVisitsOnceAsync(
         DateOnly fromInclusive,
         DateOnly toInclusive,
+        int pageSize,
         CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
@@ -132,7 +185,7 @@ internal sealed class MyDrApiClient : IDisposable
         for (var pageNumber = 1; pageNumber <= MaximumPages; pageNumber++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var relativeUri = BuildVisitsUri(fromInclusive, toInclusive, pageNumber);
+            var relativeUri = BuildVisitsUri(fromInclusive, toInclusive, pageNumber, pageSize);
             using var response = await SendAuthorizedGetAsync(relativeUri, cancellationToken).ConfigureAwait(false);
             var page = await DeserializeAsync<MyDrVisitPage>(
                 response,
@@ -141,6 +194,10 @@ internal sealed class MyDrApiClient : IDisposable
 
             if (page?.Results is null)
                 throw new MyDrApiException("MyDR zwrócił niepełną listę wizyt.");
+            // Serwer nie może zwrócić więcej, niż zamówiono; inaczej numeracja
+            // stron nie odpowiada naszemu rozmiarowi i lista mogłaby mieć luki.
+            if (page.Results.Count > pageSize)
+                throw new MyDrApiException("MyDR zwrócił stronę wizyt większą niż zamówiona.") { IsPaginationMismatch = true };
             if (page.Count is { } count)
             {
                 if (count < 0 || expectedCount is { } previousCount && previousCount != count)
@@ -171,7 +228,7 @@ internal sealed class MyDrApiClient : IDisposable
 
         if (!completed) throw new MyDrApiException("MyDR zwrócił zbyt wiele stron z listą wizyt.");
         if (expectedCount is { } total && visits.Count != total)
-            throw new MyDrApiException("MyDR zwrócił niepełny zestaw wizyt dla wybranego miesiąca.");
+            throw new MyDrApiException("MyDR zwrócił niepełny zestaw wizyt dla wybranego miesiąca.") { IsPaginationMismatch = true };
 
         return visits.Values
             .OrderBy(visit => visit.Date, StringComparer.Ordinal)
@@ -402,6 +459,7 @@ internal sealed class MyDrApiClient : IDisposable
         try
         {
             if (!isOAuthRequest) await WaitForApiRequestSlotAsync(cancellationToken).ConfigureAwait(false);
+            _beforeRequest?.Invoke();
             var response = await _http.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
@@ -513,22 +571,22 @@ internal sealed class MyDrApiClient : IDisposable
         }
     }
 
-    private static string BuildVisitsUri(DateOnly fromInclusive, DateOnly toInclusive, int pageNumber) =>
+    private static string BuildVisitsUri(DateOnly fromInclusive, DateOnly toInclusive, int pageNumber, int pageSize) =>
         "visits/?visit_kind=Prywatna" +
         $"&date_from={fromInclusive.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}" +
         $"&date_to={toInclusive.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}" +
         $"&ordering=date&page={pageNumber.ToString(CultureInfo.InvariantCulture)}" +
-        $"&page_size={PageSize.ToString(CultureInfo.InvariantCulture)}";
+        $"&page_size={pageSize.ToString(CultureInfo.InvariantCulture)}";
 
     private static bool IsLastPage(MyDrVisitPage page, int requestedPage)
     {
         if (page.CurrentPage is { } currentPage && currentPage != requestedPage)
-            throw new MyDrApiException("MyDR zwrócił nieprawidłowy numer strony wizyt.");
+            throw new MyDrApiException("MyDR zwrócił nieprawidłowy numer strony wizyt.") { IsPaginationMismatch = true };
 
         if (page.LastPage is { } lastPage)
         {
             if (lastPage < 1 || lastPage < requestedPage)
-                throw new MyDrApiException("MyDR zwrócił nieprawidłową liczbę stron wizyt.");
+                throw new MyDrApiException("MyDR zwrócił nieprawidłową liczbę stron wizyt.") { IsPaginationMismatch = true };
             return requestedPage >= lastPage;
         }
 
@@ -628,4 +686,8 @@ internal sealed class MyDrApiException : Exception
     // Lista wizyt zmieniła się w trakcie stronicowania (rejestracja dodała lub
     // anulowała wizytę). Ponowienie listy od pierwszej strony zwykle wystarcza.
     public bool IsListingInconsistent { get; init; }
+
+    // Numeracja stron lub liczba wyników nie zgadza się z zamówionym rozmiarem
+    // strony (np. serwer przyciął page_size inaczej, niż opisał to w last_page).
+    public bool IsPaginationMismatch { get; init; }
 }

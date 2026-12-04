@@ -28,6 +28,9 @@ internal static class AppPaths
     public static string MetadataRateFile => Path.Combine(Root, "metadata-rate.dat");
     public static string MyDrCredentialsFile => Path.Combine(Root, "mydr-credentials.dat");
     public static string MyDrStateFile => Path.Combine(Root, "mydr-state.dat");
+    // Niesekretny licznik zapytań MyDR w bieżącym miesiącu (bez DPAPI: nie
+    // zawiera danych konta, a musi być czytelny także po zmianie poświadczeń).
+    public static string MyDrUsageFile => Path.Combine(Root, "mydr-usage.json");
     public static string KsefHistoryCoverageFile => Path.Combine(Root, "ksef-history.json");
     public static string LogFile => Path.Combine(Root, "app.log");
     public static string UpdateFailureFile => Path.Combine(Root, "update-failure.txt");
@@ -892,6 +895,40 @@ internal sealed class AppStore
     }
 
     private static bool FileOrBackupExists(string path) => File.Exists(path) || File.Exists(path + ".bak");
+
+    // Odczyt licznika zapytań MyDR. Plik główny i .bak są czytane niezależnie,
+    // a wygrywa nowszy odczyt: uszkodzenie jednego z nich nie zeruje licznika.
+    // Brak obu plików (lub oba nieczytelne) oznacza start od zera.
+    public MyDrRequestUsage? LoadMyDrRequestUsage()
+    {
+        lock (_gate)
+        {
+            MyDrRequestUsage? result = null;
+            foreach (var path in new[] { AppPaths.MyDrUsageFile, AppPaths.MyDrUsageFile + ".bak" })
+            {
+                try
+                {
+                    if (!File.Exists(path)) continue;
+                    var usage = MyDrRequestUsage.TryParse(WithTransientIoRetry(() => File.ReadAllText(path)));
+                    if (usage is null)
+                        Log.Warning("MyDR", "Plik licznika zapytań MyDR jest uszkodzony. Użyto kopii albo rozpoczęto od zera.");
+                    result = MyDrRequestUsage.Newer(result, usage);
+                }
+                catch (Exception exception)
+                {
+                    Log.Warning("MyDR", "Nie odczytano licznika zapytań MyDR.", exception);
+                }
+            }
+            return result;
+        }
+    }
+
+    public void SaveMyDrRequestUsage(MyDrRequestUsage usage)
+    {
+        ArgumentNullException.ThrowIfNull(usage);
+        var bytes = usage.ToJsonBytes();
+        lock (_gate) AtomicWrite(AppPaths.MyDrUsageFile, bytes);
+    }
 
     // Pozwala odróżnić brak konfiguracji od chwilowo nieczytelnego pliku.
     public bool HasStoredToken() => FileOrBackupExists(AppPaths.TokenFile);

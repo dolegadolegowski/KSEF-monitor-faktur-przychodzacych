@@ -102,6 +102,8 @@ internal static class UserFacingErrors
     public static string ForMyDrSynchronization(Exception exception)
     {
         exception = Unwrap(exception);
+        // Komunikat lokalnego limitu zapytań jest już napisany dla użytkownika.
+        if (exception is MyDrRequestBudgetException) return exception.Message;
         if (exception is InvalidOperationException &&
             exception.Message.Contains("danych dostępowych MyDR", StringComparison.OrdinalIgnoreCase))
             return "Brakuje danych dostępowych MyDR. Uzupełnij je w ustawieniach.";

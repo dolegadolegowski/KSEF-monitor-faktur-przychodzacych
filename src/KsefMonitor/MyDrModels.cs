@@ -137,6 +137,26 @@ internal sealed class MyDrAttachedPrivateService
     }
 }
 
+// Access Token MyDR przechowywany wyłącznie w pamięci procesu (nigdy na
+// dysku), aby kolejne operacje w ciągu jego ważności nie wymieniały co raz
+// Refresh Tokena — każda wymiana to dodatkowe zapytanie z miesięcznego limitu.
+internal sealed class MyDrAccessTokenLease
+{
+    public MyDrAccessTokenLease(string accessToken, DateTimeOffset validUntilUtc)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(accessToken);
+        AccessToken = accessToken;
+        ValidUntilUtc = validUntilUtc;
+    }
+
+    public string AccessToken { get; }
+    public DateTimeOffset ValidUntilUtc { get; }
+
+    public bool IsUsableAt(DateTimeOffset utcNow, TimeSpan safetyMargin) => ValidUntilUtc - safetyMargin > utcNow;
+
+    public override string ToString() => $"MyDrAccessTokenLease {{ ValidUntilUtc = {ValidUntilUtc:O}, AccessToken = [REDACTED] }}";
+}
+
 internal sealed class MyDrRawToken
 {
     [JsonPropertyName("expires_in")]
@@ -176,6 +196,11 @@ public static class MyDrVisitStateClassifier
         if (string.IsNullOrWhiteSpace(state)) return false;
         return PerformedStates.Contains(Normalize(state));
     }
+
+    // Dokumentacja MyDR: wizyty archiwalnej nie można już modyfikować, więc
+    // raz policzona kwota jej usług jest ostateczna.
+    public static bool IsArchived(string? state) =>
+        !string.IsNullOrWhiteSpace(state) && string.Equals(Normalize(state), "ARCHIWALNA", StringComparison.Ordinal);
 
     private static string Normalize(string value)
     {

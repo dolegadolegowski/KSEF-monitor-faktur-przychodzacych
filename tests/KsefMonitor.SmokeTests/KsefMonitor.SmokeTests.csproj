@@ -14,6 +14,7 @@
     <Compile Include="..\..\src\KsefMonitor\MyDrModels.cs" Link="MyDrModels.cs" />
     <Compile Include="..\..\src\KsefMonitor\MyDrApiClient.cs" Link="MyDrApiClient.cs" />
     <Compile Include="..\..\src\KsefMonitor\MyDrState.cs" Link="MyDrState.cs" />
+    <Compile Include="..\..\src\KsefMonitor\MyDrRequestBudget.cs" Link="MyDrRequestBudget.cs" />
     <Compile Include="..\..\src\KsefMonitor\ApplicationLog.cs" Link="ApplicationLog.cs" />
     <Compile Include="..\..\src\KsefMonitor\SecretRedactor.cs" Link="SecretRedactor.cs" />
     <Compile Include="..\..\src\KsefMonitor\UserFacingErrors.cs" Link="UserFacingErrors.cs" />
