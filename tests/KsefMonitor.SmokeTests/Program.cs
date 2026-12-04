@@ -82,6 +82,8 @@ TestInvoiceNewState();
 TestNewBadgeExpiresNextDay();
 TestBusinessReport();
 TestSellerClassifier();
+TestBusinessReportDataGaps();
+TestSellerKeywordBoundaries();
 TestMyDrMonthArchive();
 TestStateContextIsolation();
 TestStatusBanner();
@@ -570,6 +572,102 @@ static void TestSellerClassifier()
         "Niejednoznaczne nazwisko nie może zostać przypisane do przypadkowej osoby.");
     Require(classifier.Classify(new StoredInvoice { SellerName = "Gabinet Lekarski dr Maria Wiśniewska" }).Category == CostCategory.Doctors,
         "Nazwa praktyki lekarskiej nie trafia do kosztów lekarzy.");
+}
+
+static void TestBusinessReportDataGaps()
+{
+    var invoices = new List<StoredInvoice>
+    {
+        ReportInvoice("G1", "Jan Kowalski", "5265877635", new DateOnly(2026, 9, 5), 4000m),
+        ReportInvoice("G2", "Jan Kowalski", "5265877635", new DateOnly(2026, 10, 5), 4000m),
+        ReportInvoice("G3", "Jan Kowalski", "5265877635", new DateOnly(2026, 11, 5), 4000m),
+        ReportInvoice("G4", "Jan Kowalski", "5265877635", new DateOnly(2026, 12, 2), 4000m),
+        ReportInvoice("G5", "Biuro Rachunkowe Bilans", "9512339876", new DateOnly(2026, 11, 8), 1000m)
+    };
+    var noBreakdown = new MyDrMonthSummary { Year = 2026, Month = 10, GrossAmount = 10000m, VisitCount = 40, DoctorBreakdownAvailable = false };
+    var months = new Dictionary<(int, int), MyDrMonthSummary>
+    {
+        [(2026, 9)] = ReportMyDrMonth(2026, 9, 10000m, (10, "Jan Kowalski", 10000m, 40)),
+        [(2026, 10)] = noBreakdown,
+        [(2026, 11)] = ReportMyDrMonth(2026, 11, 10000m, (10, "Jan Kowalski", 10000m, 40))
+    };
+    var knownDoctors = new[] { new MyDrDoctorTurnover { PersonnelId = 10, DisplayName = "Jan Kowalski", GrossAmount = 1m, VisitCount = 1 } };
+    MyDrMonthSummary? Lookup(int y, int m) => months.TryGetValue((y, m), out var v) ? v : null;
+
+    // Grudzień ma faktury lekarza, ale brak przychodu MyDR: udział lekarzy
+    // musi być liczony tylko z miesięcy, w których znany jest przychód.
+    var full = BusinessReportCalculator.Build(invoices, Lookup, new DateOnly(2026, 12, 1), 4,
+        new Dictionary<string, string>(), new DateOnly(2026, 12, 4), knownDoctors);
+    Require(full.DoctorCostShare == 12000m / 30000m && full.MonthsWithIncome == 3,
+        "Udział faktur lekarzy liczy koszty z miesięcy bez przychodu MyDR.");
+
+    // Miesiąc bez podziału obrotu na lekarzy: wynik lekarza jest nieznany, nie stratą.
+    var octoberDoctor = full.Find(2026, 10)!.Doctors.Single(d => d.PersonnelId == 10);
+    Require(!octoberDoctor.RevenueKnown && octoberDoctor.Result is null && octoberDoctor.CostShare is null &&
+            octoberDoctor.InvoiceCost == 4000m,
+        "Lekarz bez podziału obrotu MyDR pokazuje fałszywą stratę.");
+    Require(full.Find(2026, 11)!.Doctors.Single(d => d.PersonnelId == 10).Result == 6000m,
+        "Wynik lekarza z podziałem obrotu nie jest liczony.");
+
+    // Miesiące sprzed pełnej historii KSeF mają nieznane koszty.
+    var partial = BusinessReportCalculator.Build(invoices, Lookup, new DateOnly(2026, 12, 1), 4,
+        new Dictionary<string, string>(), new DateOnly(2026, 12, 4), knownDoctors, new DateOnly(2026, 11, 1));
+    var september = partial.Find(2026, 9)!;
+    var november = partial.Find(2026, 11)!;
+    Require(!september.CostsKnown && september.Income is null && september.Margin is null &&
+            november.CostsKnown && november.Income == 5000m,
+        "Miesiąc bez pełnych danych KSeF nie może liczyć dochodu z zerowymi kosztami.");
+    Require(partial.TotalIncome == 5000m && partial.TotalCosts == 9000m && partial.MonthsWithCosts == 2 &&
+            partial.DoctorCostShare == 4000m / 10000m,
+        "Sumy okresu wliczają miesiące bez pełnych danych KSeF.");
+    Require(september.Doctors.Single(d => d.PersonnelId == 10) is { CostKnown: false, Result: null },
+        "Wynik lekarza w miesiącu bez danych KSeF nie może być równy całemu obrotowi.");
+    var csv = BusinessReportCalculator.ToCsv(partial);
+    Require(csv.Contains("2026-09;10000,00;;;;;;;;40;250,00;;;;;;", StringComparison.Ordinal) &&
+            csv.Contains("2026-11;10000,00;5000,00", StringComparison.Ordinal),
+        "Eksport CSV pokazuje niepełne koszty KSeF jak prawdziwe kwoty.");
+    var none = BusinessReportCalculator.Build(invoices, Lookup, new DateOnly(2026, 12, 1), 4,
+        new Dictionary<string, string>(), new DateOnly(2026, 12, 4), knownDoctors, DateOnly.MaxValue);
+    Require(none.Months.All(m => !m.CostsKnown) && none.TotalIncome is null && none.DoctorCostShare is null,
+        "Bez synchronizacji KSeF raport nie może pokazywać dochodu.");
+
+    // Jeden NIP z różnymi nazwami sprzedawcy: jedna klasyfikacja (najnowsza
+    // faktura) dla kategorii, tabeli lekarzy i wiersza dostawcy.
+    var renamed = new List<StoredInvoice>
+    {
+        ReportInvoice("R1", "Jan Kowalski", "5265877635", new DateOnly(2026, 11, 3), 2000m),
+        ReportInvoice("R2", "JK Usługi Sp. z o.o.", "5265877635", new DateOnly(2026, 11, 20), 3000m)
+    };
+    var renamedMonth = BusinessReportCalculator.Build(renamed, Lookup, new DateOnly(2026, 11, 1), 1,
+        new Dictionary<string, string>(), new DateOnly(2026, 12, 4), knownDoctors).Months[0];
+    var supplier = renamedMonth.Suppliers.Single();
+    Require(supplier.Category == CostCategory.Other && renamedMonth.CostsByCategory[CostCategory.Other] == 5000m &&
+            renamedMonth.DoctorCosts == 0m && renamedMonth.Doctors.All(d => d.InvoiceCost == 0m),
+        "Faktury jednego dostawcy trafiają do różnych kategorii zależnie od zapisu nazwy.");
+}
+
+static void TestSellerKeywordBoundaries()
+{
+    var classifier = new SellerClassifier(null, []);
+    string Category(string name) => classifier.Classify(new StoredInvoice { SellerName = name }).Category;
+    Require(Category("MAGAZYN MEDYCZNY SP. Z O.O.") == CostCategory.Other, "„GAZ” w środku wyrazu oznacza lokal i media.");
+    Require(Category("Gazeta Lokalna") == CostCategory.Other, "„GAZ” na początku innego wyrazu oznacza lokal i media.");
+    Require(Category("Linea Meble") == CostCategory.Other, "„INEA” w środku wyrazu oznacza lokal i media.");
+    Require(Category("Medi Plus Sp. z o.o.") == CostCategory.Premises, "Pełny wyraz „PLUS” przestał oznaczać operatora.");
+    Require(Category("Grupczyk Usługi") == CostCategory.Other, "„UPC” w środku wyrazu oznacza lokal i media.");
+    Require(Category("PGNiG Obrót Detaliczny") == CostCategory.Premises &&
+            Category("Polska Spółka Gazownictwa") == CostCategory.Premises &&
+            Category("E.ON Polska S.A.") == CostCategory.Premises &&
+            Category("Energa Obrót") == CostCategory.Premises &&
+            Category("Tauron Sprzedaż sp. z o.o.") == CostCategory.Premises &&
+            Category("P4 Sp. z o.o.") == CostCategory.Premises,
+        "Dostawca mediów nie jest rozpoznawany po słowie kluczowym.");
+    Require(Category("Polpharma S.A.") == CostCategory.Medical && Category("Apteka Pod Lipami") == CostCategory.Medical &&
+            Category("Hurtownia Medyczna Zdrowie") == CostCategory.Medical,
+        "Dostawca materiałów medycznych nie jest rozpoznawany po słowie kluczowym.");
+    Require(Category("Indywidualna Praktyka Lekarska Maria Nowak") == CostCategory.Doctors &&
+            Category("Lekarze Rodzinni s.c.") == CostCategory.Doctors,
+        "Praktyka lekarska nie jest rozpoznawana po słowie kluczowym.");
 }
 
 static void TestMyDrMonthArchive()

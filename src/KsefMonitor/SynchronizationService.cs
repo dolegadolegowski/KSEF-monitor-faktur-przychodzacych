@@ -1279,6 +1279,31 @@ internal sealed class SynchronizationService : IDisposable
         _shutdown.Dispose();
         _syncGate.Dispose();
     }
+
+    // Pierwszy miesiąc, od którego lokalny cache zawiera wszystkie faktury KSeF.
+    // Raporty nie mogą traktować miesięcy przed nim jako „zero kosztów”.
+    // null: KSeF nieskonfigurowany albo jeszcze nigdy nie zsynchronizowany.
+    public DateOnly? GetCostCoverageFromMonth()
+    {
+        // Konfigurację czytamy przed _stateGate: inne ścieżki blokują
+        // _configurationGate, a potem _stateGate.
+        if (!IsConfigured) return null;
+        var oldestVisible = KsefHistoryWindow.GetOldestVisibleMonth(DateTimeOffset.UtcNow);
+        DateOnly? coveredFrom;
+        lock (_stateGate)
+        {
+            if (State.LastSuccessfulSyncUtc is not null)
+                coveredFrom = _historyCoverageFromMonth;
+            else
+                // Trwa uzupełnianie historii po aktualizacji: kompletny jest tylko
+                // zakres pobrany wcześniej, czyli miesiące od granicy uzupełniania.
+                coveredFrom = State.HistoricalBackfillBeforeIssueDate is { } cutoff
+                    ? new DateOnly(cutoff.Year, cutoff.Month, 1)
+                    : null;
+        }
+        // Faktury starsze niż widoczny zakres są przycinane z cache.
+        return coveredFrom is { } month ? (month < oldestVisible ? oldestVisible : month) : null;
+    }
 }
 
 // Jedno źródło granic widocznej historii KSeF liczonych w czasie polskim.

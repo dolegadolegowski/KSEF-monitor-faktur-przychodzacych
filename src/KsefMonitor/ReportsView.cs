@@ -71,6 +71,10 @@ internal sealed class ReportsView : UserControl
     private bool _showAllSuppliers;
     private bool _historyRunning;
     private CancellationTokenSource? _historyCancellation;
+    // Wynik ostatniego uzupełniania historii zostaje widoczny także po
+    // przeliczeniu widoku, aby użytkownik zobaczył sukces albo przyczynę błędu.
+    private string? _historyResultText;
+    private string _ksefGapReason = string.Empty;
     private bool _twoColumns;
 
     public ReportsView(
@@ -248,11 +252,20 @@ internal sealed class ReportsView : UserControl
                 .SelectMany(summary => summary.DoctorTurnovers)
                 .ToList();
             var categories = _settings.SellerCategories;
+            // Miesiące sprzed pełnej historii KSeF (albo wszystkie, gdy KSeF nie
+            // był jeszcze zsynchronizowany) mają nieznane koszty zamiast zera.
+            var ksefCoverage = _ksef.GetCostCoverageFromMonth();
+            var costsCompleteFrom = ksefCoverage ?? DateOnly.MaxValue;
+            _ksefGapReason = ksefCoverage is not null
+                ? "Pobrana historia faktur KSeF jest jeszcze niepełna (trwa jej uzupełnianie albo miesiąc jest poza 12-miesięcznym zakresem)."
+                : _ksef.IsConfigured
+                    ? "Faktury KSeF nie zostały jeszcze pobrane — poczekaj na pierwszą synchronizację."
+                    : "KSeF nie jest skonfigurowany — koszty z faktur nie są dostępne.";
 
             _report = BusinessReportCalculator.Build(invoices, _myDr.GetMonthSummary, currentMonth,
-                _settings.PeriodMonths, categories, today, knownDoctors);
+                _settings.PeriodMonths, categories, today, knownDoctors, costsCompleteFrom);
             var detail = BusinessReportCalculator.Build(invoices, _myDr.GetMonthSummary, selectedMonth, 2,
-                categories, today, knownDoctors);
+                categories, today, knownDoctors, costsCompleteFrom);
             var month = detail.Months[^1];
             var previous = detail.Months[0];
 
@@ -293,27 +306,37 @@ internal sealed class ReportsView : UserControl
             month.Revenue is null ? "Brak obrotu MyDR dla tego miesiąca." : Change(month.Revenue, previous.Revenue, "m/m"),
             RevenueBrush,
             ChangeTone(month.Revenue, previous.Revenue, higherIsBetter: true)));
-        _kpis.Children.Add(KpiCard(
-            "Koszty (faktury KSeF)",
-            Money(month.Costs),
-            $"{month.InvoiceCount} faktur  •  {Change(month.Costs, previous.Costs, "m/m")}",
-            OtherCostBrush,
-            ChangeTone(month.Costs, previous.Costs, higherIsBetter: false)));
+        // Poprzedni miesiąc bez pełnych danych KSeF (np. przycięty z cache)
+        // nie może służyć do porównania kosztów ani dochodu.
+        decimal? previousCosts = previous.CostsKnown ? previous.Costs : null;
+        _kpis.Children.Add(month.CostsKnown
+            ? KpiCard(
+                "Koszty (faktury KSeF)",
+                Money(month.Costs),
+                $"{month.InvoiceCount} faktur  •  {Change(month.Costs, previousCosts, "m/m")}",
+                OtherCostBrush,
+                ChangeTone(month.Costs, previousCosts, higherIsBetter: false))
+            : KpiCard("Koszty (faktury KSeF)", "brak danych KSeF", _ksefGapReason, OtherCostBrush, 0));
         var income = month.Income;
         _kpis.Children.Add(KpiCard(
             "Dochód",
             income is { } value ? Money(value) : "—",
-            month.Margin is { } margin ? $"marża {Percent(margin)}  •  {Change(income, previous.Income, "m/m")}" : "Wymaga danych z MyDR.",
+            month.Margin is { } margin ? $"marża {Percent(margin)}  •  {Change(income, previous.Income, "m/m")}"
+                : income is not null ? Change(income, previous.Income, "m/m")
+                : month.Revenue is null ? "Wymaga danych z MyDR."
+                : "Wymaga pełnych danych KSeF.",
             income is < 0 ? NegativeBrush : Accent,
             income is null ? 0 : income < 0 ? -1 : ChangeTone(income, previous.Income, higherIsBetter: true),
             valueBrush: income is < 0 ? NegativeBrush : null));
-        _kpis.Children.Add(KpiCard(
-            "Faktury od lekarzy",
-            Money(month.DoctorCosts),
-            month.Revenue is > 0 ? $"{Percent(month.DoctorCosts / month.Revenue.Value)} przychodu  •  pozostałe {Money(month.OtherCosts)}"
-                : $"pozostałe koszty {Money(month.OtherCosts)}",
-            DoctorCostBrush,
-            0));
+        _kpis.Children.Add(month.CostsKnown
+            ? KpiCard(
+                "Faktury od lekarzy",
+                Money(month.DoctorCosts),
+                month.Revenue is > 0 ? $"{Percent(month.DoctorCosts / month.Revenue.Value)} przychodu  •  pozostałe {Money(month.OtherCosts)}"
+                    : $"pozostałe koszty {Money(month.OtherCosts)}",
+                DoctorCostBrush,
+                0)
+            : KpiCard("Faktury od lekarzy", "brak danych KSeF", "Udział w przychodzie wymaga pełnych danych KSeF.", DoctorCostBrush, 0));
         _kpis.Children.Add(KpiCard(
             "Wizyty",
             month.Revenue is null ? "—" : month.VisitCount.ToString("N0", Polish),
@@ -324,20 +347,34 @@ internal sealed class ReportsView : UserControl
 
     private void RenderPeriodSummary(BusinessReport report)
     {
+        var count = report.Months.Count;
         var withRevenue = report.MonthsWithRevenue;
+        var withCosts = report.MonthsWithCosts;
+        var withIncome = report.MonthsWithIncome;
         var text = new StringBuilder();
-        text.Append(CultureInfo.InvariantCulture, $"Ostatnie {report.Months.Count} mies.: ");
+        text.Append(CultureInfo.InvariantCulture, $"Ostatnie {count} mies.: ");
+        // Przychód i koszty mogą obejmować różne miesiące, więc przy
+        // niepełnych danych podajemy, z ilu miesięcy pochodzi każda suma.
         text.Append("przychód ").Append(Money(report.TotalRevenue));
-        text.Append("  •  koszty ").Append(Money(report.TotalCosts));
+        if (withRevenue < count) text.Append(CultureInfo.InvariantCulture, $" ({withRevenue} mies.)");
+        if (withCosts > 0)
+        {
+            text.Append("  •  koszty ").Append(Money(report.TotalCosts));
+            if (withCosts < count) text.Append(CultureInfo.InvariantCulture, $" ({withCosts} mies.)");
+        }
+        else
+        {
+            text.Append("  •  koszty: brak danych KSeF");
+        }
         if (report.TotalIncome is { } income)
         {
             text.Append("  •  dochód ").Append(Money(income));
-            text.Append("  •  średnio ").Append(Money(income / withRevenue)).Append(" / mies.");
+            text.Append("  •  średnio ").Append(Money(income / withIncome)).Append(" / mies.");
         }
-        if (report.TotalRevenue > 0)
-            text.Append("  •  faktury lekarzy ").Append(Percent(report.TotalDoctorCosts / report.TotalRevenue)).Append(" przychodu");
-        if (withRevenue < report.Months.Count)
-            text.Append(CultureInfo.InvariantCulture, $"  •  dochód liczony z {withRevenue} mies. z danymi MyDR");
+        if (report.DoctorCostShare is { } doctorShare)
+            text.Append("  •  faktury lekarzy ").Append(Percent(doctorShare)).Append(" przychodu");
+        if (withIncome < count)
+            text.Append(CultureInfo.InvariantCulture, $"  •  dochód i udział lekarzy liczone z {withIncome} mies. z danymi MyDR i KSeF");
         _periodSummary.Text = text.ToString();
     }
 
@@ -348,9 +385,14 @@ internal sealed class ReportsView : UserControl
             .Where(pair => pair.Value != 0m)
             .OrderByDescending(pair => pair.Value)
             .ToList();
+        if (!month.CostsKnown)
+            _categoryContent.Children.Add(Message(
+                "Brak pełnych danych KSeF dla tego miesiąca. " + _ksefGapReason +
+                (rows.Count > 0 ? " Poniższe kwoty mogą być niepełne." : string.Empty),
+                new Thickness(0, 0, 0, rows.Count > 0 ? 8 : 0)));
         if (rows.Count == 0)
         {
-            _categoryContent.Children.Add(Message("Brak faktur kosztowych w PLN w tym miesiącu."));
+            if (month.CostsKnown) _categoryContent.Children.Add(Message("Brak faktur kosztowych w PLN w tym miesiącu."));
             return;
         }
 
@@ -400,7 +442,9 @@ internal sealed class ReportsView : UserControl
         {
             _doctorContent.Children.Add(Message(month.Revenue is null
                 ? "Brak danych MyDR dla tego miesiąca. Użyj „Uzupełnij historię MyDR” albo poczekaj na codzienną synchronizację."
-                : "Brak obrotu lekarzy i faktur od lekarzy w tym miesiącu."));
+                : month.CostsKnown
+                    ? "Brak obrotu lekarzy i faktur od lekarzy w tym miesiącu."
+                    : "Brak obrotu lekarzy w tym miesiącu. Brak pełnych danych KSeF o fakturach lekarzy."));
             return;
         }
 
@@ -411,13 +455,26 @@ internal sealed class ReportsView : UserControl
             AddRow(table, row++,
                 Cell(doctor.Name, tooltip: doctor.PersonnelId is null ? "Faktura lekarza bez dopasowania do osoby z MyDR. Sprawdź nazwę lub kategorię dostawcy." : null,
                     foreground: doctor.PersonnelId is null ? MutedBrush : null),
-                Cell(doctor.Revenue == 0m ? "—" : Money(doctor.Revenue), right: true),
-                Cell(doctor.VisitCount == 0 ? "—" : doctor.VisitCount.ToString("N0", Polish), right: true),
-                Cell(doctor.InvoiceCost == 0m ? "—" : Money(doctor.InvoiceCost), right: true),
-                Cell(Money(doctor.Result), right: true, bold: true, foreground: doctor.Result < 0 ? NegativeBrush : null),
+                Cell(!doctor.RevenueKnown ? "brak danych" : doctor.Revenue == 0m ? "—" : Money(doctor.Revenue), right: true,
+                    foreground: doctor.RevenueKnown ? null : MutedBrush),
+                Cell(!doctor.RevenueKnown || doctor.VisitCount == 0 ? "—" : doctor.VisitCount.ToString("N0", Polish), right: true),
+                Cell(!doctor.CostKnown ? "brak danych" : doctor.InvoiceCost == 0m ? "—" : Money(doctor.InvoiceCost), right: true,
+                    foreground: doctor.CostKnown ? null : MutedBrush),
+                // Nieznany obrót albo koszt to „brak danych”, nie strata na czerwono.
+                doctor.Result is { } result
+                    ? Cell(Money(result), right: true, bold: true, foreground: result < 0 ? NegativeBrush : null)
+                    : Cell("brak danych", right: true, foreground: MutedBrush),
                 Cell(doctor.CostShare is { } share ? Percent(share) : "—", right: true));
         }
         _doctorContent.Children.Add(table);
+        if (month.Doctors.Any(doctor => doctor.PersonnelId is not null && !doctor.RevenueKnown))
+            _doctorContent.Children.Add(Message(
+                "Brak podziału obrotu MyDR na lekarzy w tym miesiącu – pokazano tylko faktury.",
+                new Thickness(0, 8, 0, 0)));
+        if (!month.CostsKnown)
+            _doctorContent.Children.Add(Message(
+                "Brak pełnych danych KSeF dla tego miesiąca – wynik lekarzy nie jest liczony.",
+                new Thickness(0, 8, 0, 0)));
         _doctorContent.Children.Add(Message(
             "Wynik = obrót lekarza w MyDR − faktury wystawione przez lekarza. Faktury są przypisywane po imieniu i nazwisku w nazwie sprzedawcy; " +
             "kategorię dostawcy możesz zmienić poniżej.",
@@ -427,9 +484,14 @@ internal sealed class ReportsView : UserControl
     private void RenderSuppliers(ReportMonth month)
     {
         _supplierContent.Children.Clear();
+        if (!month.CostsKnown)
+            _supplierContent.Children.Add(Message(
+                "Brak pełnych danych KSeF dla tego miesiąca. " + _ksefGapReason +
+                (month.Suppliers.Count > 0 ? " Lista dostawców może być niepełna." : string.Empty),
+                new Thickness(0, 0, 0, month.Suppliers.Count > 0 ? 8 : 0)));
         if (month.Suppliers.Count == 0)
         {
-            _supplierContent.Children.Add(Message("Brak faktur kosztowych w PLN w tym miesiącu."));
+            if (month.CostsKnown) _supplierContent.Children.Add(Message("Brak faktur kosztowych w PLN w tym miesiącu."));
             return;
         }
 
@@ -531,6 +593,12 @@ internal sealed class ReportsView : UserControl
                 $"Brak danych MyDR dla: {string.Join(", ", missing)}. Codzienna synchronizacja przelicza bieżący i 3 poprzednie miesiące, " +
                 "a starsze zachowuje w archiwum. Brakującą historię pobierzesz przyciskiem „Uzupełnij historię MyDR”.",
                 new Thickness(0, 6, 0, 0)));
+        var missingKsef = report.Months.Where(item => !item.CostsKnown).Select(item => MonthShort(item.FirstDay)).ToList();
+        if (missingKsef.Count > 0)
+            _notes.Children.Add(Message(
+                $"Brak danych KSeF dla: {string.Join(", ", missingKsef)}. {_ksefGapReason} " +
+                "Koszty, dochód i marża tych miesięcy nie są liczone ani wliczane do sum okresu.",
+                new Thickness(0, 6, 0, 0)));
         if (month.IsCurrentMonth)
             _notes.Children.Add(Message("Bieżący miesiąc jest w toku — kwoty będą rosły wraz z kolejnymi wizytami i fakturami.", new Thickness(0, 6, 0, 0)));
     }
@@ -547,7 +615,7 @@ internal sealed class ReportsView : UserControl
         }
         _historyButton.Content = "Uzupełnij historię MyDR";
         _historyButton.IsEnabled = status.IsConfigured && !status.IsSynchronizing;
-        _historyStatus.Text = status.IsSynchronizing ? "Trwa synchronizacja MyDR…" : string.Empty;
+        _historyStatus.Text = status.IsSynchronizing ? "Trwa synchronizacja MyDR…" : _historyResultText ?? string.Empty;
     }
 
     private async Task ToggleHistoryAsync()
@@ -572,26 +640,27 @@ internal sealed class ReportsView : UserControl
         if (answer != MessageBoxResult.Yes) return;
 
         _historyRunning = true;
+        _historyResultText = null;
         _historyCancellation = new CancellationTokenSource(TimeSpan.FromHours(4));
         _historyStatus.Text = "Pobieranie historii MyDR… postęp widać na dolnym pasku. Możesz dalej korzystać z aplikacji.";
         UpdateHistoryButton();
         try
         {
             await _myDr.RefreshHistoryAsync(_historyCancellation.Token).ConfigureAwait(true);
-            _historyStatus.Text = $"Historia MyDR uzupełniona ({DateTime.Now:HH:mm}).";
+            _historyResultText = $"Historia MyDR uzupełniona ({DateTime.Now:HH:mm}).";
         }
         catch (OperationCanceledException)
         {
-            _historyStatus.Text = "Przerwano pobieranie historii. Już przeliczone wizyty zostaną wykorzystane przy kolejnej próbie dzisiaj.";
+            _historyResultText = "Przerwano pobieranie historii. Już przeliczone wizyty zostaną wykorzystane przy kolejnej próbie dzisiaj.";
         }
         catch (InvalidOperationException exception) when (exception.Message.Contains("już trwa", StringComparison.Ordinal))
         {
-            _historyStatus.Text = "Trwa inna synchronizacja MyDR. Spróbuj ponownie za chwilę.";
+            _historyResultText = "Trwa inna synchronizacja MyDR. Spróbuj ponownie za chwilę.";
         }
         catch (Exception exception)
         {
             _store.Log.Warning("Raporty", "Nie udało się uzupełnić historii MyDR.", exception);
-            _historyStatus.Text = UserFacingErrors.ForMyDrSynchronization(exception);
+            _historyResultText = UserFacingErrors.ForMyDrSynchronization(exception);
         }
         finally
         {
@@ -861,10 +930,10 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
 
         _plot = new Rect(68, 12, Math.Max(10, ActualWidth - 68 - 10), Math.Max(10, ActualHeight - 12 - 34));
-        var values = _months.SelectMany(month => new[]
-        {
-            month.Revenue ?? 0m, month.Costs, month.Income ?? 0m, month.DoctorCosts, month.OtherCosts
-        }).ToList();
+        // Niepełne koszty (brak danych KSeF) nie mogą wpływać na skalę osi.
+        var values = _months.SelectMany(month => month.CostsKnown
+            ? new[] { month.Revenue ?? 0m, month.Costs, month.Income ?? 0m, month.DoctorCosts, month.OtherCosts }
+            : new[] { month.Revenue ?? 0m }).ToList();
         var (min, max, step) = NiceScale((double)values.Min(), (double)values.Max());
         double Y(decimal value) => _plot.Bottom - ((double)value - min) / (max - min) * _plot.Height;
 
@@ -892,16 +961,23 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
 
             var zero = Y(0m);
             var revenueLeft = center - barWidth - 1.5;
-            if (month.Revenue is { } revenue)
-                DrawBar(dc, ReportsView.RevenueBrush, revenueLeft, barWidth, zero, Y(revenue));
-            else
+            var costLeft = center + 1.5;
+            void DrawMissing(double middle)
             {
                 var missing = Text("brak", 10, ReportsView.MutedBrush, dpi);
-                dc.DrawText(missing, new Point(revenueLeft + barWidth / 2 - missing.Width / 2, zero - missing.Height - 2));
+                dc.DrawText(missing, new Point(middle - missing.Width / 2, zero - missing.Height - 2));
             }
+            if (month.Revenue is { } revenue)
+                DrawBar(dc, ReportsView.RevenueBrush, revenueLeft, barWidth, zero, Y(revenue));
+            else if (month.CostsKnown)
+                DrawMissing(revenueLeft + barWidth / 2);
 
-            var costLeft = center + 1.5;
-            if (month.DoctorCosts >= 0 && month.OtherCosts >= 0)
+            if (!month.CostsKnown)
+            {
+                // Brak obu źródeł: jeden napis, aby dwa nie nachodziły na siebie.
+                DrawMissing(month.Revenue is null ? center : costLeft + barWidth / 2);
+            }
+            else if (month.DoctorCosts >= 0 && month.OtherCosts >= 0)
             {
                 DrawBar(dc, ReportsView.DoctorCostBrush, costLeft, barWidth, zero, Y(month.DoctorCosts));
                 DrawBar(dc, ReportsView.OtherCostBrush, costLeft, barWidth, Y(month.DoctorCosts), Y(month.DoctorCosts + month.OtherCosts));
@@ -990,10 +1066,12 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         {
             title + (month.IsCurrentMonth ? " (w toku)" : string.Empty),
             "Przychód MyDR: " + (month.Revenue is { } revenue ? ReportsView.MoneyExact(revenue) : "brak danych"),
-            $"Koszty: {ReportsView.MoneyExact(month.Costs)} (lekarze {ReportsView.MoneyExact(month.DoctorCosts)}, pozostałe {ReportsView.MoneyExact(month.OtherCosts)})",
+            month.CostsKnown
+                ? $"Koszty: {ReportsView.MoneyExact(month.Costs)} (lekarze {ReportsView.MoneyExact(month.DoctorCosts)}, pozostałe {ReportsView.MoneyExact(month.OtherCosts)})"
+                : "Koszty: brak danych KSeF",
             "Dochód: " + (month.Income is { } income ? ReportsView.MoneyExact(income) : "—") +
             (month.Margin is { } margin ? $"  •  marża {ReportsView.Percent(margin)}" : string.Empty),
-            $"Faktury: {month.InvoiceCount}  •  wizyty: {(month.Revenue is null ? "—" : month.VisitCount.ToString(ReportsView.Polish))}"
+            $"Faktury: {(month.CostsKnown ? month.InvoiceCount.ToString(ReportsView.Polish) : "—")}  •  wizyty: {(month.Revenue is null ? "—" : month.VisitCount.ToString(ReportsView.Polish))}"
         };
         _toolTip.Content = string.Join(Environment.NewLine, lines);
     }
@@ -1005,7 +1083,9 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
     {
         min = Math.Min(0, min);
         max = Math.Max(0, max);
-        if (max - min < 1) max = min + 1;
+        // Minimalny zakres 100 zł daje krok co najmniej 20 zł, więc etykiety
+        // osi bez miejsc po przecinku nie powtarzają się przy braku danych.
+        if (max - min < 100) max = min + 100;
         var rawStep = (max - min) / 5;
         var magnitude = Math.Pow(10, Math.Floor(Math.Log10(rawStep)));
         var normalized = rawStep / magnitude;

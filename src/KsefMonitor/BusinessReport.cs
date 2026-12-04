@@ -50,23 +50,27 @@ internal sealed record SellerClassification(string Category, bool IsManual, long
 // sprzedawcy, a na końcu proste słowa kluczowe nazw firm.
 internal sealed class SellerClassifier
 {
+    // Słowa kluczowe dopasowujemy od początku wyrazu, aby „GAZ” nie trafiał
+    // w „MAGAZYN”, a „INEA” w „LINEA”. Składnia: „*” na końcu = dowolna
+    // końcówka (rdzeń wyrazu), „*” na początku = także wewnątrz wyrazu,
+    // bez gwiazdek = cały wyraz.
     private static readonly string[] DoctorKeywords =
     [
-        "PRAKTYKA LEKARSKA", "GABINET LEKARSKI", "PRAKTYKA LEKARZA", "LEKARZ", "PRAKTYKA PIELEGNIARSKA",
-        "PRAKTYKA FIZJOTERAPEUTYCZNA", "GABINET STOMATOLOGICZNY", "PRAKTYKA STOMATOLOGICZNA",
-        "PRAKTYKA PSYCHOLOGICZNA", "GABINET PSYCHOLOGICZNY", "INDYWIDUALNA PRAKTYKA", "SPECJALISTYCZNA PRAKTYKA"
+        "PRAKTYKA LEKARSK*", "GABINET LEKARSK*", "PRAKTYKA LEKARZ*", "LEKARZ*", "PRAKTYKA PIELEGNIARSK*",
+        "PRAKTYKA FIZJOTERAPEUTYCZN*", "GABINET STOMATOLOGICZN*", "PRAKTYKA STOMATOLOGICZN*",
+        "PRAKTYKA PSYCHOLOGICZN*", "GABINET PSYCHOLOGICZN*", "INDYWIDUALNA PRAKTYKA*", "SPECJALISTYCZNA PRAKTYKA*"
     ];
 
     private static readonly string[] MedicalKeywords =
     [
-        "FARMAC", "APTEK", "HURTOWNIA MEDYCZN", "MEDICAL", "PHARMA", "LABORATORI", "DIAGNOSTYK", "SPRZET MEDYCZN"
+        "FARMAC*", "APTEK*", "HURTOWNIA MEDYCZN*", "*MEDICAL*", "*PHARMA*", "LABORATORI*", "DIAGNOSTYK*", "SPRZET MEDYCZN*"
     ];
 
     private static readonly string[] PremisesKeywords =
     [
-        "ENERG", "TAURON", "PGE ", "ENEA", "INNOGY", "E.ON", "PGNIG", "GAZ", "WODOCIAG", "WODNO", "CIEPL",
-        "ORANGE", "T-MOBILE", "PLAY ", "P4 ", "POLKOMTEL", "PLUS ", "NETIA", "VECTRA", "UPC", "INEA", "CZYNSZ",
-        "NIERUCHOMOSC", "WSPOLNOTA MIESZKANIOWA", "SPOLDZIELNIA MIESZKANIOWA"
+        "ENERG*", "TAURON", "PGE", "ENEA", "INNOGY", "E.ON", "PGNIG", "GAZ", "GAZOWNI*", "WODOCIAG*", "WODNO*", "CIEPL*",
+        "ORANGE", "T-MOBILE", "PLAY", "P4", "POLKOMTEL", "PLUS", "NETIA", "VECTRA", "UPC", "INEA", "CZYNSZ*",
+        "NIERUCHOMOSC*", "WSPOLNOTA MIESZKANIOWA", "SPOLDZIELNIA MIESZKANIOWA"
     ];
 
     private readonly IReadOnlyDictionary<string, string> _manual;
@@ -104,14 +108,32 @@ internal sealed class SellerClassifier
         if (ambiguousDoctor)
             return new SellerClassification(CostCategory.Doctors, false, null, null);
 
-        var name = NormalizeText(invoice.SellerName) + " ";
-        if (DoctorKeywords.Any(keyword => name.Contains(keyword, StringComparison.Ordinal)))
+        var name = NormalizeText(invoice.SellerName);
+        if (DoctorKeywords.Any(keyword => ContainsKeyword(name, keyword)))
             return new SellerClassification(CostCategory.Doctors, false, null, null);
-        if (MedicalKeywords.Any(keyword => name.Contains(keyword, StringComparison.Ordinal)))
+        if (MedicalKeywords.Any(keyword => ContainsKeyword(name, keyword)))
             return new SellerClassification(CostCategory.Medical, false, null, null);
-        if (PremisesKeywords.Any(keyword => name.Contains(keyword, StringComparison.Ordinal)))
+        if (PremisesKeywords.Any(keyword => ContainsKeyword(name, keyword)))
             return new SellerClassification(CostCategory.Premises, false, null, null);
         return new SellerClassification(CostCategory.Other, false, null, null);
+    }
+
+    private static bool ContainsKeyword(string name, string pattern)
+    {
+        var anyStart = pattern.StartsWith('*');
+        var anyEnd = pattern.EndsWith('*');
+        var keyword = pattern.Trim('*');
+        if (keyword.Length == 0) return false;
+        for (var index = name.IndexOf(keyword, StringComparison.Ordinal);
+             index >= 0;
+             index = name.IndexOf(keyword, index + 1, StringComparison.Ordinal))
+        {
+            var end = index + keyword.Length;
+            var startOk = anyStart || index == 0 || !char.IsLetterOrDigit(name[index - 1]);
+            var endOk = anyEnd || end == name.Length || !char.IsLetterOrDigit(name[end]);
+            if (startOk && endOk) return true;
+        }
+        return false;
     }
 
     private (long Id, string Name)? MatchDoctor(string? sellerName, out bool ambiguous)
@@ -197,11 +219,15 @@ internal sealed record ReportDoctor(
     decimal Revenue,
     int VisitCount,
     decimal InvoiceCost,
-    int InvoiceCount)
+    int InvoiceCount,
+    bool RevenueKnown = true,
+    bool CostKnown = true)
 {
-    public decimal Result => Revenue - InvoiceCost;
-    public decimal? CostShare => Revenue > 0 ? InvoiceCost / Revenue : null;
-    public decimal? RevenuePerVisit => VisitCount > 0 ? Revenue / VisitCount : null;
+    // Bez podziału obrotu MyDR albo pełnych faktur KSeF wynik jest nieznany,
+    // a nie równy samym fakturom (fałszywa strata) lub samemu obrotowi.
+    public decimal? Result => RevenueKnown && CostKnown ? Revenue - InvoiceCost : null;
+    public decimal? CostShare => RevenueKnown && CostKnown && Revenue > 0 ? InvoiceCost / Revenue : null;
+    public decimal? RevenuePerVisit => RevenueKnown && VisitCount > 0 ? Revenue / VisitCount : null;
 }
 
 internal sealed class ReportMonth
@@ -210,6 +236,9 @@ internal sealed class ReportMonth
     public int Month { get; init; }
     public bool IsCurrentMonth { get; init; }
     public decimal? Revenue { get; init; }
+    // false: miesiąc sprzed pełnej historii KSeF w cache. Kwoty kosztów są
+    // wtedy niepełne i nie mogą udawać zera w dochodzie ani marży.
+    public bool CostsKnown { get; init; } = true;
     public int VisitCount { get; init; }
     public int ServiceCount { get; init; }
     public decimal Costs { get; init; }
@@ -224,7 +253,7 @@ internal sealed class ReportMonth
 
     public decimal DoctorCosts => CostsByCategory.TryGetValue(CostCategory.Doctors, out var value) ? value : 0m;
     public decimal OtherCosts => Costs - DoctorCosts;
-    public decimal? Income => Revenue is { } revenue ? revenue - Costs : null;
+    public decimal? Income => Revenue is { } revenue && CostsKnown ? revenue - Costs : null;
     public decimal? Margin => Revenue is > 0 && Income is { } income ? income / Revenue.Value : null;
     public decimal? RevenuePerVisit => Revenue is { } revenue && VisitCount > 0 ? revenue / VisitCount : null;
     public DateOnly FirstDay => new(Year, Month, 1);
@@ -236,12 +265,21 @@ internal sealed class BusinessReport
     public IReadOnlyList<ReportMonth> Months { get; init; } = [];
 
     public decimal TotalRevenue => Months.Sum(month => month.Revenue ?? 0m);
-    public decimal TotalCosts => Months.Sum(month => month.Costs);
-    public decimal TotalDoctorCosts => Months.Sum(month => month.DoctorCosts);
     public int MonthsWithRevenue => Months.Count(month => month.Revenue is not null);
-    public decimal? TotalIncome => MonthsWithRevenue == 0
+    public decimal TotalCosts => Months.Where(month => month.CostsKnown).Sum(month => month.Costs);
+    public int MonthsWithCosts => Months.Count(month => month.CostsKnown);
+    public decimal TotalDoctorCosts => Months.Where(month => month.CostsKnown).Sum(month => month.DoctorCosts);
+
+    // Dochód i wskaźniki liczymy tylko z miesięcy, w których znamy zarówno
+    // przychód MyDR, jak i pełne koszty KSeF; inaczej licznik i mianownik
+    // obejmowałyby różne miesiące.
+    public int MonthsWithIncome => Months.Count(month => month.Income is not null);
+    public decimal? TotalIncome => MonthsWithIncome == 0
         ? null
-        : Months.Where(month => month.Revenue is not null).Sum(month => month.Income ?? 0m);
+        : Months.Sum(month => month.Income ?? 0m);
+    public decimal RevenueWithIncome => Months.Where(month => month.Income is not null).Sum(month => month.Revenue ?? 0m);
+    public decimal DoctorCostsWithIncome => Months.Where(month => month.Income is not null).Sum(month => month.DoctorCosts);
+    public decimal? DoctorCostShare => RevenueWithIncome > 0 ? DoctorCostsWithIncome / RevenueWithIncome : null;
 
     public ReportMonth? Find(int year, int month) =>
         Months.FirstOrDefault(item => item.Year == year && item.Month == month);
@@ -258,7 +296,8 @@ internal static class BusinessReportCalculator
         int monthCount,
         IReadOnlyDictionary<string, string>? manualCategories,
         DateOnly today,
-        IEnumerable<MyDrDoctorTurnover>? knownDoctors = null)
+        IEnumerable<MyDrDoctorTurnover>? knownDoctors = null,
+        DateOnly costsCompleteFromMonth = default)
     {
         ArgumentNullException.ThrowIfNull(invoices);
         ArgumentNullException.ThrowIfNull(myDrMonth);
@@ -279,7 +318,23 @@ internal static class BusinessReportCalculator
             .ToList();
         var classifier = new SellerClassifier(manualCategories, doctors);
 
-        var invoicesByMonth = invoices
+        // Jedna klasyfikacja na dostawcę (NIP) według najnowszej faktury.
+        // Różne zapisy nazwy sprzedawcy nie mogą dzielić jego kosztów między
+        // kategorie, tabelę lekarzy i wiersz dostawcy.
+        var allInvoices = invoices.ToList();
+        var classifications = allInvoices
+            .GroupBy(SellerClassifier.GetSellerKey, StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => classifier.Classify(group
+                    .OrderByDescending(invoice => invoice.IssueDate)
+                    .ThenByDescending(invoice => invoice.PermanentStorageDate ?? DateTimeOffset.MinValue)
+                    .ThenByDescending(invoice => invoice.KsefNumber, StringComparer.Ordinal)
+                    .First()),
+                StringComparer.Ordinal);
+        var completeFrom = new DateOnly(costsCompleteFromMonth.Year, costsCompleteFromMonth.Month, 1);
+
+        var invoicesByMonth = allInvoices
             .Where(invoice => invoice.IssueDate != DateOnly.MinValue)
             .GroupBy(invoice => new DateOnly(invoice.IssueDate.Year, invoice.IssueDate.Month, 1))
             .ToDictionary(group => group.Key, group => group.ToList());
@@ -288,7 +343,7 @@ internal static class BusinessReportCalculator
         foreach (var (month, summary) in summaries.OrderBy(pair => pair.Key))
         {
             invoicesByMonth.TryGetValue(month, out var monthInvoices);
-            months.Add(BuildMonth(month, monthInvoices ?? [], summary, classifier, today));
+            months.Add(BuildMonth(month, monthInvoices ?? [], summary, classifications, month >= completeFrom, today));
         }
 
         return new BusinessReport { Months = months };
@@ -298,7 +353,8 @@ internal static class BusinessReportCalculator
         DateOnly month,
         List<StoredInvoice> invoices,
         MyDrMonthSummary? summary,
-        SellerClassifier classifier,
+        IReadOnlyDictionary<string, SellerClassification> classifications,
+        bool costsKnown,
         DateOnly today)
     {
         var domestic = invoices
@@ -311,9 +367,9 @@ internal static class BusinessReportCalculator
 
         foreach (var invoice in domestic)
         {
-            var classification = classifier.Classify(invoice);
-            byCategory[classification.Category] += invoice.GrossAmount;
             var key = SellerClassifier.GetSellerKey(invoice);
+            var classification = classifications[key];
+            byCategory[classification.Category] += invoice.GrossAmount;
             suppliers[key] = suppliers.TryGetValue(key, out var existing)
                 ? (existing.Sample, existing.Class, existing.Gross + invoice.GrossAmount, existing.Net + invoice.NetAmount, existing.Count + 1)
                 : (invoice, classification, invoice.GrossAmount, invoice.NetAmount, 1);
@@ -332,25 +388,29 @@ internal static class BusinessReportCalculator
         }
 
         var doctors = new List<ReportDoctor>();
+        var breakdownAvailable = summary is { DoctorBreakdownAvailable: true };
         if (summary is { DoctorBreakdownAvailable: true })
         {
             foreach (var turnover in summary.DoctorTurnovers)
             {
                 doctorCosts.Remove(turnover.PersonnelId, out var cost);
                 doctors.Add(new ReportDoctor(turnover.PersonnelId, turnover.DisplayName, turnover.GrossAmount,
-                    turnover.VisitCount, cost.Amount, cost.Count));
+                    turnover.VisitCount, cost.Amount, cost.Count, RevenueKnown: true, CostKnown: costsKnown));
             }
         }
-        // Lekarz rozpoznany po nazwisku, ale bez obrotu w tym miesiącu.
+        // Lekarz rozpoznany po nazwisku, ale bez obrotu w tym miesiącu. Zero
+        // obrotu jest pewne tylko wtedy, gdy MyDR podał podział na lekarzy.
         foreach (var (personnelId, cost) in doctorCosts)
         {
             var name = suppliers.Values
                 .Select(supplier => supplier.Class)
                 .FirstOrDefault(item => item.MatchedPersonnelId == personnelId)?.MatchedPersonnelName;
-            doctors.Add(new ReportDoctor(personnelId, name ?? MyDrPersonnelName.Fallback(personnelId), 0m, 0, cost.Amount, cost.Count));
+            doctors.Add(new ReportDoctor(personnelId, name ?? MyDrPersonnelName.Fallback(personnelId), 0m, 0, cost.Amount, cost.Count,
+                RevenueKnown: breakdownAvailable, CostKnown: costsKnown));
         }
+        // Faktury bez dopasowania do osoby z MyDR: obrotu nie da się przypisać.
         foreach (var (_, cost) in unmatchedDoctorSuppliers)
-            doctors.Add(new ReportDoctor(null, cost.Name, 0m, 0, cost.Amount, cost.Count));
+            doctors.Add(new ReportDoctor(null, cost.Name, 0m, 0, cost.Amount, cost.Count, RevenueKnown: false, CostKnown: costsKnown));
 
         var supplierRows = suppliers
             .Select(pair => new ReportSupplier(
@@ -374,6 +434,7 @@ internal static class BusinessReportCalculator
             Month = month.Month,
             IsCurrentMonth = month == currentMonth,
             Revenue = summary?.GrossAmount,
+            CostsKnown = costsKnown,
             VisitCount = summary?.VisitCount ?? 0,
             ServiceCount = summary?.ServiceCount ?? 0,
             Costs = domestic.Sum(invoice => invoice.GrossAmount),
@@ -407,23 +468,26 @@ internal static class BusinessReportCalculator
         foreach (var month in report.Months)
         {
             string Money(decimal? value) => value is { } amount ? amount.ToString("0.00", culture) : string.Empty;
+            // Miesiąc bez pełnych danych KSeF: puste komórki kosztów zamiast
+            // niepełnych kwot, które w arkuszu wyglądałyby na prawdziwe.
+            decimal? Cost(decimal value) => month.CostsKnown ? value : null;
             var cells = new List<string>
             {
                 month.Key,
                 Money(month.Revenue),
-                Money(month.Costs),
-                Money(month.CostsNet),
-                Money(month.CostsVat),
-                Money(month.DoctorCosts),
-                Money(month.OtherCosts),
+                Money(Cost(month.Costs)),
+                Money(Cost(month.CostsNet)),
+                Money(Cost(month.CostsVat)),
+                Money(Cost(month.DoctorCosts)),
+                Money(Cost(month.OtherCosts)),
                 Money(month.Income),
                 month.Margin is { } margin ? (margin * 100m).ToString("0.0", culture) : string.Empty,
                 month.VisitCount.ToString(culture),
                 Money(month.RevenuePerVisit),
-                month.InvoiceCount.ToString(culture)
+                month.CostsKnown ? month.InvoiceCount.ToString(culture) : string.Empty
             };
             cells.AddRange(CostCategory.All.Select(category =>
-                Money(month.CostsByCategory.TryGetValue(category, out var value) ? value : 0m)));
+                Money(Cost(month.CostsByCategory.TryGetValue(category, out var value) ? value : 0m))));
             builder.AppendLine(string.Join(';', cells.Select(EscapeCsv)));
         }
         return builder.ToString();
