@@ -24,23 +24,54 @@ internal sealed class ReportsView : UserControl
 {
     internal static readonly CultureInfo Polish = CultureInfo.GetCultureInfo("pl-PL");
     internal static readonly Brush Accent = Freeze(new SolidColorBrush(Color.FromRgb(20, 73, 122)));
-    internal static readonly Brush RevenueBrush = Freeze(new SolidColorBrush(Color.FromRgb(46, 138, 87)));
-    internal static readonly Brush DoctorCostBrush = Freeze(new SolidColorBrush(Color.FromRgb(214, 137, 16)));
-    internal static readonly Brush OtherCostBrush = Freeze(new SolidColorBrush(Color.FromRgb(132, 150, 176)));
+    // Paleta oparta na Okabe-Ito (czytelna przy daltonizmie). Przychód ma
+    // niebieskawą zieleń, której nie używa żaden segment kosztów.
+    internal static readonly Brush RevenueBrush = Freeze(new SolidColorBrush(Color.FromRgb(0, 140, 104)));
+    internal static readonly Brush DoctorCostBrush = Freeze(new SolidColorBrush(Color.FromRgb(230, 159, 0)));
+    internal static readonly Brush OtherCostBrush = Freeze(new SolidColorBrush(Color.FromRgb(150, 160, 175)));
     internal static readonly Brush NegativeBrush = Freeze(new SolidColorBrush(Color.FromRgb(192, 57, 43)));
     internal static readonly Brush MutedBrush = Freeze(new SolidColorBrush(Color.FromRgb(91, 102, 116)));
     internal static readonly Brush TextBrush = Freeze(new SolidColorBrush(Color.FromRgb(31, 45, 61)));
+    // Koszty własne: odrębny kolor z delikatnym kreskowaniem, aby było widać,
+    // że nie pochodzą z faktur KSeF.
+    internal static readonly Brush ManualCostBrush = CreateHatchBrush(Color.FromRgb(213, 94, 0), Color.FromArgb(120, 255, 255, 255));
     private static readonly Brush CardBorder = Freeze(new SolidColorBrush(Color.FromRgb(225, 229, 235)));
     private static readonly Brush SubtleFill = Freeze(new SolidColorBrush(Color.FromRgb(238, 242, 247)));
+
+    // Segment wykresu obejmujący wszystkie koszty własne (spoza KSeF).
+    internal const string ManualSegment = "Koszty własne";
+
+    // Kolejność ułożenia w stosie od dołu: największe typowo koszty (lekarze)
+    // przy osi, koszty własne na samej górze.
+    internal static IReadOnlyList<string> CostSegments { get; } = [.. CostCategory.All, ManualSegment];
 
     private static readonly IReadOnlyDictionary<string, Brush> CategoryBrushes = new Dictionary<string, Brush>
     {
         [CostCategory.Doctors] = DoctorCostBrush,
-        [CostCategory.Medical] = Freeze(new SolidColorBrush(Color.FromRgb(91, 141, 201))),
-        [CostCategory.Premises] = Freeze(new SolidColorBrush(Color.FromRgb(140, 109, 179))),
-        [CostCategory.Services] = Freeze(new SolidColorBrush(Color.FromRgb(62, 160, 160))),
-        [CostCategory.Other] = OtherCostBrush
+        [CostCategory.Medical] = Freeze(new SolidColorBrush(Color.FromRgb(0, 114, 178))),
+        [CostCategory.Premises] = Freeze(new SolidColorBrush(Color.FromRgb(204, 121, 167))),
+        [CostCategory.Services] = Freeze(new SolidColorBrush(Color.FromRgb(86, 180, 233))),
+        [CostCategory.Other] = OtherCostBrush,
+        [ManualSegment] = ManualCostBrush
     };
+
+    internal static Brush SegmentBrush(string segment) =>
+        CategoryBrushes.TryGetValue(segment, out var brush) ? brush : OtherCostBrush;
+
+    internal static string SegmentLabel(string segment) => segment switch
+    {
+        CostCategory.Other => "Pozostałe (KSeF)",
+        ManualSegment => "Koszty własne (spoza KSeF)",
+        _ => segment
+    };
+
+    // Kwota segmentu w miesiącu. Bez pełnych danych KSeF znane są tylko koszty własne.
+    internal static decimal SegmentAmount(ReportMonth month, string segment)
+    {
+        if (segment == ManualSegment) return month.ManualCostsTotal;
+        if (!month.CostsKnown) return 0m;
+        return month.CostsByCategory.TryGetValue(segment, out var value) ? value : 0m;
+    }
 
     private const int CollapsedSupplierCount = 12;
 
@@ -65,6 +96,7 @@ internal sealed class ReportsView : UserControl
     private readonly Border _doctorCard;
     private readonly StackPanel _doctorContent = new();
     private readonly StackPanel _supplierContent = new();
+    private readonly StackPanel _manualContent = new();
     private readonly StackPanel _notes = new();
     private readonly Button _historyButton = new();
     private readonly Button _exportButton = new();
@@ -83,6 +115,13 @@ internal sealed class ReportsView : UserControl
     private DateOnly _historyResultDate;
     private string _ksefGapReason = string.Empty;
     private bool _twoColumns;
+    // Koszty własne (spoza KSeF). _manualCostsCanSave = false: pliku nie dało
+    // się odczytać, więc edycja jest zablokowana, aby go nie nadpisać.
+    private List<ManualCost> _manualCosts = [];
+    private bool _manualCostsCanSave = true;
+    private string? _manualCostsWarning;
+    // Miesiąc pokazany w szczegółach (domyślny miesiąc nowego kosztu własnego).
+    private DateOnly _detailMonth;
 
     public ReportsView(
         AppStore store,
@@ -93,6 +132,7 @@ internal sealed class ReportsView : UserControl
         _ksef = ksef;
         _myDr = myDr;
         _settings = store.LoadReportSettings();
+        LoadManualCosts();
 
         _categoryCard = CreateCard("Struktura kosztów", _categoryContent);
         _doctorCard = CreateCard("Lekarze: przychód z MyDR a faktury kosztowe", _doctorContent);
@@ -107,6 +147,7 @@ internal sealed class ReportsView : UserControl
         _detailGrid.Children.Add(_categoryCard);
         _detailGrid.Children.Add(_doctorCard);
         _content.Children.Add(_detailGrid);
+        _content.Children.Add(CreateCard("Koszty własne (spoza KSeF)", _manualContent, new Thickness(0, 14, 0, 0)));
         _content.Children.Add(CreateCard("Dostawcy i kategorie kosztów", _supplierContent, new Thickness(0, 14, 0, 0)));
         _content.Children.Add(CreateCard("Jak liczone są raporty", _notes, new Thickness(0, 14, 0, 0)));
         ApplyDetailLayout(twoColumns: true);
@@ -247,18 +288,31 @@ internal sealed class ReportsView : UserControl
         var body = new StackPanel();
         var legend = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
         legend.Children.Add(LegendItem(RevenueBrush, "Przychód (MyDR)"));
-        legend.Children.Add(LegendItem(DoctorCostBrush, "Koszty: lekarze"));
-        legend.Children.Add(LegendItem(OtherCostBrush, "Koszty: pozostałe"));
         legend.Children.Add(LegendItem(Accent, "Dochód", line: true));
-        legend.Children.Add(new TextBlock
+        var costs = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        costs.Children.Add(new TextBlock
         {
-            Text = "Kliknij miesiąc, aby zobaczyć szczegóły.",
+            Text = "Koszty:",
+            FontSize = 11.5,
+            Foreground = MutedBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)
+        });
+        // Pola wyboru zamiast samej legendy: odznaczenie ukrywa część kosztów
+        // (skala się przelicza), co ułatwia porównanie pozostałych. Spacja
+        // przełącza pole także z klawiatury.
+        foreach (var segment in CostSegments)
+            costs.Children.Add(LegendToggle(segment));
+        body.Children.Add(legend);
+        body.Children.Add(costs);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Kliknij miesiąc, aby zobaczyć szczegóły. Odznacz kategorię, aby ukryć ją na wykresie (dochód się nie zmienia).",
             Foreground = MutedBrush,
             FontSize = 11.5,
-            Margin = new Thickness(12, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0)
         });
-        body.Children.Add(legend);
         body.Children.Add(_chart);
         return CreateCard("Przychód, koszty i dochód", body, new Thickness(0, 14, 0, 0));
     }
@@ -285,6 +339,7 @@ internal sealed class ReportsView : UserControl
             var (oldestMonth, currentMonth) = GetPeriodWindow();
             var selectedMonth = ClampToWindow(_selectedMonth ?? currentMonth, oldestMonth, currentMonth);
             _selectedMonth = selectedMonth == currentMonth ? null : selectedMonth;
+            _detailMonth = selectedMonth;
             _previousMonth.IsEnabled = selectedMonth > oldestMonth;
             _nextMonth.IsEnabled = selectedMonth < currentMonth;
             var invoices = _ksef.GetInvoicesSnapshot();
@@ -304,10 +359,12 @@ internal sealed class ReportsView : UserControl
                     ? "Faktury KSeF nie zostały jeszcze pobrane — poczekaj na pierwszą synchronizację."
                     : "KSeF nie jest skonfigurowany — koszty z faktur nie są dostępne.";
 
+            // Po chwilowej blokadzie pliku kosztów własnych ponawiamy odczyt.
+            if (!_manualCostsCanSave) LoadManualCosts();
             _report = BusinessReportCalculator.Build(invoices, _myDr.GetMonthSummary, currentMonth,
-                _settings.PeriodMonths, categories, today, knownDoctors, costsCompleteFrom);
+                _settings.PeriodMonths, categories, today, knownDoctors, costsCompleteFrom, _manualCosts);
             var detail = BusinessReportCalculator.Build(invoices, _myDr.GetMonthSummary, selectedMonth, 2,
-                categories, today, knownDoctors, costsCompleteFrom);
+                categories, today, knownDoctors, costsCompleteFrom, _manualCosts);
             var month = detail.Months[^1];
             var previous = detail.Months[0];
 
@@ -325,6 +382,7 @@ internal sealed class ReportsView : UserControl
             RenderPeriodSummary(_report);
             RenderCategories(month);
             RenderDoctors(month);
+            RenderManualCosts(month);
             RenderSuppliers(month);
             RenderNotes(_report, month);
             UpdateHistoryButton();
@@ -350,15 +408,20 @@ internal sealed class ReportsView : UserControl
             ChangeTone(month.Revenue, previous.Revenue, higherIsBetter: true)));
         // Poprzedni miesiąc bez pełnych danych KSeF (np. przycięty z cache)
         // nie może służyć do porównania kosztów ani dochodu.
-        decimal? previousCosts = previous.CostsKnown ? previous.Costs : null;
+        decimal? previousCosts = previous.CostsKnown ? previous.TotalCosts : null;
+        var manualPart = month.ManualCostsTotal != 0m ? $"  •  w tym koszty własne {Money(month.ManualCostsTotal)}" : string.Empty;
         _kpis.Children.Add(month.CostsKnown
             ? KpiCard(
-                "Koszty (faktury KSeF)",
-                Money(month.Costs),
-                $"{month.InvoiceCount} faktur  •  {Change(month.Costs, previousCosts, "m/m")}",
+                "Koszty",
+                Money(month.TotalCosts),
+                $"{month.InvoiceCount} faktur KSeF{manualPart}  •  {Change(month.TotalCosts, previousCosts, "m/m")}",
                 OtherCostBrush,
-                ChangeTone(month.Costs, previousCosts, higherIsBetter: false))
-            : KpiCard("Koszty (faktury KSeF)", "brak danych KSeF", _ksefGapReason, OtherCostBrush, 0));
+                ChangeTone(month.TotalCosts, previousCosts, higherIsBetter: false))
+            // Same koszty własne nie są pełnymi kosztami miesiąca: bez faktur
+            // KSeF pokazujemy brak danych, a koszty własne tylko w opisie.
+            : KpiCard("Koszty", "brak danych KSeF",
+                _ksefGapReason + (month.ManualCostsTotal != 0m ? $" Koszty własne: {Money(month.ManualCostsTotal)}." : string.Empty),
+                OtherCostBrush, 0));
         var income = month.Income;
         _kpis.Children.Add(KpiCard(
             "Dochód",
@@ -374,8 +437,8 @@ internal sealed class ReportsView : UserControl
             ? KpiCard(
                 "Faktury od lekarzy",
                 Money(month.DoctorCosts),
-                month.Revenue is > 0 ? $"{Percent(month.DoctorCosts / month.Revenue.Value)} przychodu  •  pozostałe {Money(month.OtherCosts)}"
-                    : $"pozostałe koszty {Money(month.OtherCosts)}",
+                month.Revenue is > 0 ? $"{Percent(month.DoctorCosts / month.Revenue.Value)} przychodu  •  pozostałe koszty {Money(month.TotalCosts - month.DoctorCosts)}"
+                    : $"pozostałe koszty {Money(month.TotalCosts - month.DoctorCosts)}",
                 DoctorCostBrush,
                 0)
             : KpiCard("Faktury od lekarzy", "brak danych KSeF", "Udział w przychodzie wymaga pełnych danych KSeF.", DoctorCostBrush, 0));
@@ -402,7 +465,10 @@ internal sealed class ReportsView : UserControl
         if (withCosts > 0)
         {
             text.Append("  •  koszty ").Append(Money(report.TotalCosts));
-            if (withCosts < count) text.Append(CultureInfo.InvariantCulture, $" ({withCosts} mies.)");
+            var details = new List<string>();
+            if (withCosts < count) details.Add(withCosts.ToString(CultureInfo.InvariantCulture) + " mies.");
+            if (report.TotalManualCosts != 0m) details.Add("w tym własne " + Money(report.TotalManualCosts));
+            if (details.Count > 0) text.Append(" (").Append(string.Join(", ", details)).Append(')');
         }
         else
         {
@@ -425,55 +491,244 @@ internal sealed class ReportsView : UserControl
         _categoryContent.Children.Clear();
         var rows = month.CostsByCategory
             .Where(pair => pair.Value != 0m)
-            .OrderByDescending(pair => pair.Value)
+            .OrderBy(pair => SegmentOrder(pair.Key))
+            .ToList();
+        var manualRows = month.ManualCostsByKind
+            .Where(pair => pair.Value != 0m)
             .ToList();
         if (!month.CostsKnown)
             _categoryContent.Children.Add(Message(
                 "Brak pełnych danych KSeF dla tego miesiąca. " + _ksefGapReason +
-                (rows.Count > 0 ? " Poniższe kwoty mogą być niepełne." : string.Empty),
-                new Thickness(0, 0, 0, rows.Count > 0 ? 8 : 0)));
-        if (rows.Count == 0)
+                (rows.Count > 0 ? " Poniższe kwoty faktur mogą być niepełne." : string.Empty),
+                new Thickness(0, 0, 0, rows.Count + manualRows.Count > 0 ? 8 : 0)));
+        if (rows.Count == 0 && manualRows.Count == 0)
         {
-            if (month.CostsKnown) _categoryContent.Children.Add(Message("Brak faktur kosztowych w PLN w tym miesiącu."));
+            if (month.CostsKnown) _categoryContent.Children.Add(Message("Brak faktur kosztowych w PLN i kosztów własnych w tym miesiącu."));
             return;
         }
 
-        var max = rows.Max(pair => Math.Abs(pair.Value));
+        // Stała kolejność i kolory jak w stosie na wykresie ułatwiają porównanie.
+        var max = rows.Concat(manualRows).Max(pair => Math.Abs(pair.Value));
+        var total = month.TotalCosts;
+        if (rows.Count > 0 && manualRows.Count > 0) _categoryContent.Children.Add(GroupHeader("Faktury KSeF", first: true));
         foreach (var (category, amount) in rows)
+            _categoryContent.Children.Add(CategoryRow(SegmentLabel(category), SegmentBrush(category), amount, total, max, indent: false));
+        if (manualRows.Count > 0)
         {
-            var share = month.Costs != 0m ? amount / month.Costs : 0m;
-            var row = new Grid { Margin = new Thickness(0, 4, 0, 4) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.Children.Add(new TextBlock { Text = category, Foreground = TextBrush, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
-            var fraction = max == 0m ? 0d : (double)(Math.Abs(amount) / max);
-            var bar = new Grid { Height = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 10, 0) };
-            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, fraction), GridUnitType.Star) });
-            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, 1 - fraction), GridUnitType.Star) });
-            bar.Children.Add(new Border
-            {
-                Background = CategoryBrushes.TryGetValue(category, out var brush) ? brush : OtherCostBrush,
-                CornerRadius = new CornerRadius(3)
-            });
-            Grid.SetColumn(bar, 1);
-            row.Children.Add(bar);
-            var value = new TextBlock
-            {
-                Text = $"{Money(amount)}  ({Percent(share)})",
-                Foreground = TextBrush,
-                FontWeight = FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            Grid.SetColumn(value, 2);
-            row.Children.Add(value);
-            _categoryContent.Children.Add(row);
+            _categoryContent.Children.Add(GroupHeader("Koszty własne (spoza KSeF)", first: rows.Count == 0));
+            foreach (var (kind, amount) in manualRows)
+                _categoryContent.Children.Add(CategoryRow(kind, ManualCostBrush, amount, total, max, indent: true));
         }
 
-        _categoryContent.Children.Add(Message(
-            $"Razem {Money(month.Costs)} brutto  •  netto {Money(month.CostsNet)}  •  VAT {Money(month.CostsVat)}" +
-            (month.CorrectionCount > 0 ? $"  •  korekty: {month.CorrectionCount}" : string.Empty),
+        var summary = new StringBuilder();
+        summary.Append(CultureInfo.InvariantCulture, $"Faktury KSeF {Money(month.Costs)} brutto  •  netto {Money(month.CostsNet)}  •  VAT {Money(month.CostsVat)}");
+        if (month.CorrectionCount > 0) summary.Append(CultureInfo.InvariantCulture, $"  •  korekty: {month.CorrectionCount}");
+        if (month.ManualCostsTotal != 0m)
+        {
+            summary.Append(Environment.NewLine).Append("Koszty własne ").Append(Money(month.ManualCostsTotal));
+            summary.Append(month.CostsKnown ? "  •  razem " + Money(month.TotalCosts) : "  •  razem: brak pełnych danych KSeF");
+        }
+        _categoryContent.Children.Add(Message(summary.ToString(), new Thickness(0, 8, 0, 0)));
+    }
+
+    private static int SegmentOrder(string segment)
+    {
+        for (var index = 0; index < CostSegments.Count; index++)
+            if (CostSegments[index] == segment) return index;
+        return int.MaxValue;
+    }
+
+    private static TextBlock GroupHeader(string text, bool first) => new()
+    {
+        Text = text,
+        FontSize = 11.5,
+        FontWeight = FontWeights.SemiBold,
+        Foreground = MutedBrush,
+        Margin = new Thickness(0, first ? 0 : 8, 0, 2)
+    };
+
+    private static Grid CategoryRow(string label, Brush brush, decimal amount, decimal total, decimal max, bool indent)
+    {
+        var share = total != 0m ? amount / total : 0m;
+        var row = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(new TextBlock
+        {
+            Text = label,
+            Foreground = TextBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(indent ? 10 : 0, 0, 0, 0)
+        });
+        var fraction = max == 0m ? 0d : (double)(Math.Abs(amount) / max);
+        var bar = new Grid { Height = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 10, 0) };
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, fraction), GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, 1 - fraction), GridUnitType.Star) });
+        bar.Children.Add(new Border { Background = brush, CornerRadius = new CornerRadius(3) });
+        Grid.SetColumn(bar, 1);
+        row.Children.Add(bar);
+        var value = new TextBlock
+        {
+            Text = $"{Money(amount)}  ({Percent(share)})",
+            Foreground = TextBrush,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(value, 2);
+        row.Children.Add(value);
+        return row;
+    }
+
+    private void RenderManualCosts(ReportMonth month)
+    {
+        _manualContent.Children.Clear();
+        var header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
+        var add = new Button
+        {
+            Content = "Dodaj koszt",
+            Padding = new Thickness(10, 4, 10, 4),
+            Cursor = Cursors.Hand,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsEnabled = _manualCostsCanSave,
+            ToolTip = "Dodaj koszt bez faktury w KSeF, np. ZUS, podatek, wynagrodzenie albo ratę leasingu."
+        };
+        AutomationProperties.SetName(add, "Dodaj koszt własny");
+        add.Click += (_, _) => AddManualCost();
+        DockPanel.SetDock(add, Dock.Right);
+        header.Children.Add(add);
+        header.Children.Add(Message(
+            "Koszty bez faktur w KSeF (np. ZUS, podatki, wynagrodzenia). Są wliczane do kosztów, dochodu i marży oraz do eksportu CSV.",
+            new Thickness(0, 0, 12, 0)));
+        _manualContent.Children.Add(header);
+        if (_manualCostsWarning is { } warning)
+        {
+            _manualContent.Children.Add(new TextBlock
+            {
+                Text = warning,
+                FontSize = 12,
+                Foreground = NegativeBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+        }
+
+        if (month.ManualCosts.Count == 0)
+        {
+            _manualContent.Children.Add(Message($"Brak kosztów własnych w miesiącu: {ManualCosts.MonthName(month.FirstDay)}."));
+            return;
+        }
+
+        var table = CreateTable(["Nazwa", "Rodzaj", "Kwota", "Okres", ""], [1.5, 1.1, 0.8, 1.6, 1.0]);
+        var row = 1;
+        foreach (var cost in month.ManualCosts)
+        {
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var edit = new Button { Content = "Edytuj", Padding = new Thickness(8, 1, 8, 1), Margin = new Thickness(0, 2, 4, 2), Cursor = Cursors.Hand, IsEnabled = _manualCostsCanSave };
+            var delete = new Button { Content = "Usuń", Padding = new Thickness(8, 1, 8, 1), Margin = new Thickness(0, 2, 0, 2), Cursor = Cursors.Hand, IsEnabled = _manualCostsCanSave };
+            AutomationProperties.SetName(edit, $"Edytuj koszt własny {cost.Name}");
+            AutomationProperties.SetName(delete, $"Usuń koszt własny {cost.Name}");
+            var id = cost.Id;
+            edit.Click += (_, _) => EditManualCost(id);
+            delete.Click += (_, _) => DeleteManualCost(id);
+            actions.Children.Add(edit);
+            actions.Children.Add(delete);
+            AddRow(table, row++,
+                Cell(cost.Name),
+                Cell(ManualCostKind.Normalize(cost.Kind), foreground: MutedBrush),
+                Cell(MoneyExact(cost.Amount), right: true, bold: true),
+                Cell(ManualCosts.DescribeSchedule(cost), foreground: MutedBrush),
+                actions);
+        }
+        _manualContent.Children.Add(table);
+        _manualContent.Children.Add(Message(
+            $"Razem koszty własne w tym miesiącu: {MoneyExact(month.ManualCostsTotal)}. Zmiana kosztu powtarzanego dotyczy wszystkich jego miesięcy.",
             new Thickness(0, 8, 0, 0)));
+    }
+
+    private void LoadManualCosts()
+    {
+        var result = _store.LoadManualCosts();
+        _manualCosts = result.Costs;
+        _manualCostsCanSave = result.CanSave;
+        _manualCostsWarning = result.Warning;
+    }
+
+    private void AddManualCost()
+    {
+        var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+        var dialog = new ManualCostDialog(null, _detailMonth) { Owner = owner };
+        if (dialog.ShowDialog() != true || dialog.Result is not { } cost) return;
+        UpdateManualCosts(costs => costs.Add(cost));
+    }
+
+    private void EditManualCost(Guid id)
+    {
+        if (_manualCosts.FirstOrDefault(item => item.Id == id) is not { } existing) return;
+        var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+        var dialog = new ManualCostDialog(existing, _detailMonth) { Owner = owner };
+        if (dialog.ShowDialog() != true || dialog.Result is not { } cost) return;
+        UpdateManualCosts(costs =>
+        {
+            var index = costs.FindIndex(item => item.Id == id);
+            if (index >= 0) costs[index] = cost;
+        });
+    }
+
+    private void DeleteManualCost(Guid id)
+    {
+        if (_manualCosts.FirstOrDefault(item => item.Id == id) is not { } existing) return;
+        var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+        var month = _detailMonth;
+        if (!existing.Recurring)
+        {
+            if (MessageBox.Show(owner, $"Usunąć koszt własny „{existing.Name}” ({MoneyExact(existing.Amount)})?",
+                    "Usuń koszt własny", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
+            UpdateManualCosts(costs => costs.RemoveAll(item => item.Id == id));
+            return;
+        }
+
+        switch (ManualCostDialog.AskRecurringDelete(owner, existing, month))
+        {
+            case RecurringDeleteChoice.EndFromMonth:
+                var ended = ManualCosts.EndBefore(existing, month);
+                UpdateManualCosts(costs =>
+                {
+                    var index = costs.FindIndex(item => item.Id == id);
+                    if (index < 0) return;
+                    if (ended is null) costs.RemoveAt(index);
+                    else costs[index] = ended;
+                });
+                break;
+            case RecurringDeleteChoice.DeleteAll:
+                UpdateManualCosts(costs => costs.RemoveAll(item => item.Id == id));
+                break;
+        }
+    }
+
+    // Zapis przed podmianą listy: przy błędzie zapisu raport nadal pokazuje
+    // to, co jest na dysku.
+    private void UpdateManualCosts(Action<List<ManualCost>> change)
+    {
+        var updated = _manualCosts.Select(cost => cost.Clone()).ToList();
+        change(updated);
+        try
+        {
+            _store.SaveManualCosts(updated);
+        }
+        catch (Exception exception)
+        {
+            _store.Log.Warning("Raporty", "Nie zapisano kosztów własnych.", exception);
+            var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+            MessageBox.Show(owner, "Nie udało się zapisać kosztów własnych. Sprawdź, czy folder danych aplikacji jest dostępny, i spróbuj ponownie.",
+                "Koszty własne", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        _manualCosts = updated;
+        _manualCostsWarning = null;
+        Invalidate();
     }
 
     private void RenderDoctors(ReportMonth month)
@@ -624,8 +879,10 @@ internal sealed class ReportsView : UserControl
         _notes.Children.Clear();
         _notes.Children.Add(Message(
             "Przychód: obrót wizyt prywatnych z MyDR według daty wizyty (kwoty brutto usług). " +
-            "Koszty: faktury otrzymane w KSeF w PLN według daty wystawienia (brutto, korekty pomniejszają koszty). " +
-            "Dochód = przychód − koszty z KSeF; nie obejmuje kosztów spoza KSeF, np. wynagrodzeń, ZUS, podatków czy przychodów spoza MyDR."));
+            "Koszty: faktury otrzymane w KSeF w PLN według daty wystawienia (brutto, korekty pomniejszają koszty) " +
+            "oraz koszty własne wpisane ręcznie (np. ZUS, podatki, wynagrodzenia). " +
+            "Dochód = przychód − koszty z KSeF − koszty własne; nie obejmuje przychodów spoza MyDR. " +
+            "Koszty własne nie zastępują brakujących faktur: bez pełnych danych KSeF dochód miesiąca nie jest liczony."));
         var foreign = report.Months.Sum(item => item.ForeignCurrencyInvoiceCount);
         if (foreign > 0)
             _notes.Children.Add(Message($"Pominięto faktury w walutach obcych: {foreign}. Są widoczne na liście faktur.", new Thickness(0, 6, 0, 0)));
@@ -886,6 +1143,34 @@ internal sealed class ReportsView : UserControl
         };
     }
 
+    private CheckBox LegendToggle(string segment)
+    {
+        var content = new StackPanel { Orientation = Orientation.Horizontal };
+        content.Children.Add(new Border
+        {
+            Width = 11,
+            Height = 11,
+            Background = SegmentBrush(segment),
+            CornerRadius = new CornerRadius(2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 5, 0)
+        });
+        content.Children.Add(new TextBlock { Text = SegmentLabel(segment), FontSize = 11.5, Foreground = TextBrush, VerticalAlignment = VerticalAlignment.Center });
+        var toggle = new CheckBox
+        {
+            Content = content,
+            IsChecked = _chart.IsSegmentVisible(segment),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 14, 0),
+            Cursor = Cursors.Hand,
+            ToolTip = "Pokaż lub ukryj tę część kosztów na wykresie."
+        };
+        AutomationProperties.SetName(toggle, $"Pokaż na wykresie koszty: {SegmentLabel(segment)}");
+        toggle.Checked += (_, _) => _chart.SetSegmentVisible(segment, true);
+        toggle.Unchecked += (_, _) => _chart.SetSegmentVisible(segment, false);
+        return toggle;
+    }
+
     private static UIElement LegendItem(Brush brush, string text, bool line = false)
     {
         var item = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 14, 0) };
@@ -920,7 +1205,7 @@ internal sealed class ReportsView : UserControl
                 Margin = new Thickness(index == 0 ? 0 : 8, 0, 0, 6),
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
-            if (headers[index] == "Kategoria") header.TextAlignment = TextAlignment.Left;
+            if (headers[index] is "Kategoria" or "Rodzaj" or "Okres") header.TextAlignment = TextAlignment.Left;
             Grid.SetColumn(header, index);
             table.Children.Add(header);
         }
@@ -1000,15 +1285,38 @@ internal sealed class ReportsView : UserControl
         brush.Freeze();
         return brush;
     }
+
+    private static Brush CreateHatchBrush(Color background, Color line)
+    {
+        // Ukośna linia od rogu do rogu kafelka łączy się z sąsiednimi kafelkami
+        // w ciągłe kreskowanie.
+        var drawing = new DrawingGroup();
+        drawing.Children.Add(new GeometryDrawing(new SolidColorBrush(background), null, new RectangleGeometry(new Rect(0, 0, 6, 6))));
+        drawing.Children.Add(new GeometryDrawing(null, new Pen(new SolidColorBrush(line), 1.3), new LineGeometry(new Point(0, 6), new Point(6, 0))));
+        var brush = new DrawingBrush(drawing)
+        {
+            TileMode = TileMode.Tile,
+            Viewport = new Rect(0, 0, 6, 6),
+            ViewportUnits = BrushMappingMode.Absolute,
+            Viewbox = new Rect(0, 0, 6, 6),
+            ViewboxUnits = BrushMappingMode.Absolute,
+            Stretch = Stretch.None
+        };
+        brush.Freeze();
+        return brush;
+    }
 }
 
 // Wykres słupkowy rysowany bezpośrednio (bez zewnętrznych bibliotek):
-// przychód, koszty ułożone w stos (lekarze + pozostałe) oraz linia dochodu.
+// przychód, koszty ułożone w stos według kategorii (plus koszty własne)
+// oraz linia dochodu.
 internal sealed class MonthlyFinanceChart : FrameworkElement
 {
     private static readonly Brush GridBrush = new SolidColorBrush(Color.FromRgb(230, 234, 240));
     private static readonly Brush SelectedBrush = new SolidColorBrush(Color.FromRgb(228, 238, 250));
     private static readonly Brush HoverBrush = new SolidColorBrush(Color.FromRgb(242, 246, 251));
+    // Cienka biała linia oddziela sąsiednie segmenty stosu.
+    private static readonly Pen SegmentPen = new(Brushes.White, 0.8);
     private static readonly Typeface LabelFace = new(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
     private static readonly Typeface BoldFace = new(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
     private IReadOnlyList<ReportMonth> _months = [];
@@ -1016,6 +1324,8 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
     private int _hover = -1;
     private Rect _plot;
     private readonly ToolTip _toolTip = new() { Placement = PlacementMode.Mouse };
+    // Segmenty ukryte w legendzie. Stan obowiązuje do zamknięcia aplikacji.
+    private readonly HashSet<string> _hidden = new(StringComparer.Ordinal);
 
     public MonthlyFinanceChart()
     {
@@ -1024,7 +1334,7 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         ToolTip = _toolTip;
         ToolTipService.SetInitialShowDelay(this, 150);
         ToolTipService.SetShowDuration(this, 60000);
-        AutomationProperties.SetName(this, "Wykres miesięczny: przychód, koszty i dochód. Strzałki zmieniają miesiąc.");
+        AutomationProperties.SetName(this, "Wykres miesięczny: przychód, koszty według kategorii i dochód. Strzałki zmieniają miesiąc.");
         _toolTip.Opened += (_, _) => UpdateToolTip();
     }
 
@@ -1038,6 +1348,31 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         InvalidateVisual();
     }
 
+    public bool IsSegmentVisible(string segment) => !_hidden.Contains(segment);
+
+    public void SetSegmentVisible(string segment, bool visible)
+    {
+        var changed = visible ? _hidden.Remove(segment) : _hidden.Add(segment);
+        if (!changed) return;
+        UpdateToolTip();
+        InvalidateVisual();
+    }
+
+    // Suma widocznych segmentów osobno w górę (dodatnie) i w dół (ujemne,
+    // np. przewaga korekt), aby stos był poprawny także przy korektach.
+    private (decimal Up, decimal Down) VisibleStack(ReportMonth month)
+    {
+        decimal up = 0m, down = 0m;
+        foreach (var segment in ReportsView.CostSegments)
+        {
+            if (_hidden.Contains(segment)) continue;
+            var amount = ReportsView.SegmentAmount(month, segment);
+            if (amount >= 0) up += amount;
+            else down += amount;
+        }
+        return (up, down);
+    }
+
     protected override void OnRender(DrawingContext dc)
     {
         dc.DrawRectangle(Brushes.Transparent, null, new Rect(RenderSize));
@@ -1045,10 +1380,15 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
 
         _plot = new Rect(68, 12, Math.Max(10, ActualWidth - 68 - 10), Math.Max(10, ActualHeight - 12 - 34));
-        // Niepełne koszty (brak danych KSeF) nie mogą wpływać na skalę osi.
-        var values = _months.SelectMany(month => month.CostsKnown
-            ? new[] { month.Revenue ?? 0m, month.Costs, month.Income ?? 0m, month.DoctorCosts, month.OtherCosts }
-            : new[] { month.Revenue ?? 0m }).ToList();
+        // Skala obejmuje tylko widoczne segmenty. Niepełne koszty KSeF (brak
+        // danych) nie wpływają na skalę; koszty własne są znane zawsze.
+        var values = _months.SelectMany(month =>
+        {
+            var (up, down) = VisibleStack(month);
+            return month.CostsKnown
+                ? new[] { month.Revenue ?? 0m, month.Income ?? 0m, up, down }
+                : new[] { month.Revenue ?? 0m, up, down };
+        }).ToList();
         var (min, max, step) = NiceScale((double)values.Min(), (double)values.Max());
         double Y(decimal value) => _plot.Bottom - ((double)value - min) / (max - min) * _plot.Height;
 
@@ -1056,7 +1396,7 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         {
             var y = Math.Round(_plot.Bottom - (tick - min) / (max - min) * _plot.Height) + 0.5;
             var isZero = Math.Abs(tick) < step / 1000;
-            dc.DrawLine(new Pen(isZero ? ReportsView.MutedBrush : GridBrush, isZero ? 1 : 1), new Point(_plot.Left, y), new Point(_plot.Right, y));
+            dc.DrawLine(new Pen(isZero ? ReportsView.MutedBrush : GridBrush, 1), new Point(_plot.Left, y), new Point(_plot.Right, y));
             var label = Text(FormatAxis(tick), 11, ReportsView.MutedBrush, dpi);
             dc.DrawText(label, new Point(_plot.Left - 8 - label.Width, y - label.Height / 2));
         }
@@ -1077,29 +1417,42 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
             var zero = Y(0m);
             var revenueLeft = center - barWidth - 1.5;
             var costLeft = center + 1.5;
-            void DrawMissing(double middle)
+            void DrawMissing(double middle, double above)
             {
                 var missing = Text("brak", 10, ReportsView.MutedBrush, dpi);
-                dc.DrawText(missing, new Point(middle - missing.Width / 2, zero - missing.Height - 2));
+                dc.DrawText(missing, new Point(middle - missing.Width / 2, above - missing.Height - 2));
             }
             if (month.Revenue is { } revenue)
                 DrawBar(dc, ReportsView.RevenueBrush, revenueLeft, barWidth, zero, Y(revenue));
             else if (month.CostsKnown)
-                DrawMissing(revenueLeft + barWidth / 2);
+                DrawMissing(revenueLeft + barWidth / 2, zero);
+
+            // Stos kosztów: stała kolejność segmentów od osi (lekarze na dole).
+            decimal up = 0m, down = 0m;
+            foreach (var segment in ReportsView.CostSegments)
+            {
+                if (_hidden.Contains(segment)) continue;
+                var amount = ReportsView.SegmentAmount(month, segment);
+                if (amount == 0m) continue;
+                var brush = ReportsView.SegmentBrush(segment);
+                if (amount > 0)
+                {
+                    DrawSegment(dc, brush, costLeft, barWidth, Y(up), Y(up + amount));
+                    up += amount;
+                }
+                else
+                {
+                    DrawSegment(dc, brush, costLeft, barWidth, Y(down), Y(down + amount));
+                    down += amount;
+                }
+            }
 
             if (!month.CostsKnown)
             {
-                // Brak obu źródeł: jeden napis, aby dwa nie nachodziły na siebie.
-                DrawMissing(month.Revenue is null ? center : costLeft + barWidth / 2);
-            }
-            else if (month.DoctorCosts >= 0 && month.OtherCosts >= 0)
-            {
-                DrawBar(dc, ReportsView.DoctorCostBrush, costLeft, barWidth, zero, Y(month.DoctorCosts));
-                DrawBar(dc, ReportsView.OtherCostBrush, costLeft, barWidth, Y(month.DoctorCosts), Y(month.DoctorCosts + month.OtherCosts));
-            }
-            else
-            {
-                DrawBar(dc, ReportsView.OtherCostBrush, costLeft, barWidth, zero, Y(month.Costs));
+                // Brak faktur KSeF: napis nad ewentualnymi kosztami własnymi, aby
+                // sam ich słupek nie wyglądał na komplet kosztów. Brak obu źródeł:
+                // jeden napis, aby dwa nie nachodziły na siebie.
+                DrawMissing(month.Revenue is null ? center : costLeft + barWidth / 2, Y(up));
             }
 
             incomePoints.Add(month.Income is { } income ? (new Point(center, Y(income)), income < 0) : null);
@@ -1124,6 +1477,14 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
         var height = Math.Abs(y2 - y1);
         if (height < 0.5) return;
         dc.DrawRoundedRectangle(brush, null, new Rect(left, top, width, height), 2, 2);
+    }
+
+    private static void DrawSegment(DrawingContext dc, Brush brush, double left, double width, double y1, double y2)
+    {
+        var top = Math.Min(y1, y2);
+        var height = Math.Abs(y2 - y1);
+        if (height < 0.5) return;
+        dc.DrawRectangle(brush, height >= 3 ? SegmentPen : null, new Rect(left, top, width, height));
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -1176,19 +1537,29 @@ internal sealed class MonthlyFinanceChart : FrameworkElement
             _toolTip.Content = null;
             return;
         }
+        _toolTip.Content = string.Join(Environment.NewLine, BuildToolTipLines(month, _hidden));
+    }
+
+    internal static IReadOnlyList<string> BuildToolTipLines(ReportMonth month, IReadOnlySet<string> hidden)
+    {
+        string Hidden(string segment) => hidden.Contains(segment) ? " (ukryte)" : string.Empty;
         var title = ReportsView.Polish.TextInfo.ToTitleCase(month.FirstDay.ToDateTime(TimeOnly.MinValue).ToString("MMMM yyyy", ReportsView.Polish));
         var lines = new List<string>
         {
             title + (month.IsCurrentMonth ? " (w toku)" : string.Empty),
             "Przychód MyDR: " + (month.Revenue is { } revenue ? ReportsView.MoneyExact(revenue) : "brak danych"),
-            month.CostsKnown
-                ? $"Koszty: {ReportsView.MoneyExact(month.Costs)} (lekarze {ReportsView.MoneyExact(month.DoctorCosts)}, pozostałe {ReportsView.MoneyExact(month.OtherCosts)})"
-                : "Koszty: brak danych KSeF",
-            "Dochód: " + (month.Income is { } income ? ReportsView.MoneyExact(income) : "—") +
-            (month.Margin is { } margin ? $"  •  marża {ReportsView.Percent(margin)}" : string.Empty),
-            $"Faktury: {(month.CostsKnown ? month.InvoiceCount.ToString(ReportsView.Polish) : "—")}  •  wizyty: {(month.Revenue is null ? "—" : month.VisitCount.ToString(ReportsView.Polish))}"
+            month.CostsKnown ? "Koszty razem: " + ReportsView.MoneyExact(month.TotalCosts) : "Koszty: brak pełnych danych KSeF"
         };
-        _toolTip.Content = string.Join(Environment.NewLine, lines);
+        if (month.CostsKnown)
+            foreach (var category in CostCategory.All)
+                lines.Add($"   • {ReportsView.SegmentLabel(category)}: {ReportsView.MoneyExact(ReportsView.SegmentAmount(month, category))}{Hidden(category)}");
+        lines.Add($"   • {ReportsView.SegmentLabel(ReportsView.ManualSegment)}: {ReportsView.MoneyExact(month.ManualCostsTotal)}{Hidden(ReportsView.ManualSegment)}");
+        foreach (var (kind, amount) in month.ManualCostsByKind.Where(pair => pair.Value != 0m))
+            lines.Add($"        – {kind}: {ReportsView.MoneyExact(amount)}");
+        lines.Add("Dochód: " + (month.Income is { } income ? ReportsView.MoneyExact(income) : "—") +
+                  (month.Margin is { } margin ? $"  •  marża {ReportsView.Percent(margin)}" : string.Empty));
+        lines.Add($"Faktury: {(month.CostsKnown ? month.InvoiceCount.ToString(ReportsView.Polish) : "—")}  •  wizyty: {(month.Revenue is null ? "—" : month.VisitCount.ToString(ReportsView.Polish))}");
+        return lines;
     }
 
     private FormattedText Text(string text, double size, Brush brush, double dpi, bool bold = false) =>

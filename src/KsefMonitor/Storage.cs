@@ -22,6 +22,8 @@ internal static class AppPaths
     public static string SettingsFile => Path.Combine(Root, "settings.json");
     public static string WindowPlacementFile => Path.Combine(Root, "window.json");
     public static string ReportSettingsFile => Path.Combine(Root, "report-settings.json");
+    // Koszty własne spoza KSeF (ZUS, podatki…) wpisane ręcznie w raportach.
+    public static string ManualCostsFile => Path.Combine(Root, "manual-costs.json");
     public static string StateFile => Path.Combine(Root, "invoices.dat");
     public static string TokenFile => Path.Combine(Root, "credential.dat");
     public static string DownloadRateFile => Path.Combine(Root, "download-rate.dat");
@@ -113,6 +115,95 @@ internal sealed class AppStore
     {
         ArgumentNullException.ThrowIfNull(settings);
         lock (_gate) AtomicWrite(AppPaths.ReportSettingsFile, JsonSerializer.SerializeToUtf8Bytes(settings.Snapshot(), JsonOptions));
+    }
+
+    // Koszty własne to jedyne dane wpisywane ręcznie, więc pliku, którego nie da
+    // się odczytać, nigdy nie nadpisujemy: uszkodzony odkładamy obok, a przy
+    // chwilowej blokadzie (albo nieudanym odłożeniu) blokujemy edycję.
+    public ManualCostsLoadResult LoadManualCosts()
+    {
+        lock (_gate)
+        {
+            var path = AppPaths.ManualCostsFile;
+            try
+            {
+                if (!FileOrBackupExists(path)) return new ManualCostsLoadResult([], true, null);
+                var data = ReadTextWithBackup(path, "kosztów własnych", ManualCosts.Deserialize,
+                    allowBackupWhenPrimaryLocked: false);
+                if (data.Skipped == 0) return new ManualCostsLoadResult(data.Costs, true, null);
+                var copy = KeepManualCostsAsideLocked(move: false);
+                if (copy is not null)
+                {
+                    // Pominięte wpisy są już w kopii; zapis oczyszczonej listy sprawia,
+                    // że ostrzeżenie i kolejne kopie nie wracają przy każdym starcie.
+                    try { AtomicWrite(path, ManualCosts.Serialize(data.Costs)); }
+                    catch (Exception exception) { Log.Warning("Raporty", "Nie zapisano oczyszczonej listy kosztów własnych.", exception); }
+                }
+                Log.Warning("Raporty", $"Pominięto nieprawidłowe wpisy kosztów własnych: {data.Skipped}." +
+                    (copy is null ? " Nie udało się zachować kopii pliku." : $" Kopię pliku zachowano jako {Path.GetFileName(copy)}."));
+                return copy is null
+                    ? new ManualCostsLoadResult(data.Costs, false,
+                        "Część zapisanych kosztów własnych jest nieprawidłowa. Edycja jest zablokowana, aby nie nadpisać pliku.")
+                    : new ManualCostsLoadResult(data.Costs, true,
+                        $"Pominięto nieprawidłowe koszty własne ({data.Skipped}). Kopię pliku zachowano jako {Path.GetFileName(copy)}.");
+            }
+            catch (Exception exception) when (IsPermanentReadFailure(exception))
+            {
+                var aside = KeepManualCostsAsideLocked(move: true);
+                Log.Warning("Raporty", aside is null
+                    ? "Nie odczytano kosztów własnych i nie udało się odłożyć uszkodzonego pliku."
+                    : $"Uszkodzony plik kosztów własnych odłożono jako {Path.GetFileName(aside)}.", exception);
+                return aside is null
+                    ? new ManualCostsLoadResult([], false,
+                        "Nie udało się odczytać kosztów własnych. Edycja jest zablokowana, aby nie nadpisać pliku.")
+                    : new ManualCostsLoadResult([], true,
+                        $"Plik kosztów własnych był uszkodzony — odłożono go jako {Path.GetFileName(aside)}. Wpisz koszty ponownie albo przywróć plik.");
+            }
+            catch (Exception exception)
+            {
+                Log.Warning("Raporty", "Plik kosztów własnych jest chwilowo niedostępny.", exception);
+                return new ManualCostsLoadResult([], false,
+                    "Plik kosztów własnych jest chwilowo niedostępny. Edycja jest zablokowana — spróbuj ponownie za chwilę.");
+            }
+        }
+    }
+
+    public void SaveManualCosts(IEnumerable<ManualCost> costs)
+    {
+        ArgumentNullException.ThrowIfNull(costs);
+        var bytes = ManualCosts.Serialize(costs);
+        lock (_gate) AtomicWrite(AppPaths.ManualCostsFile, bytes);
+    }
+
+    // Zwraca ścieżkę odłożonego pliku głównego (albo .bak, gdy głównego brak);
+    // null, gdy nie udało się go zachować.
+    private string? KeepManualCostsAsideLocked(bool move)
+    {
+        var path = AppPaths.ManualCostsFile;
+        var suffix = ".corrupt-" + DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+        try
+        {
+            string? kept = null;
+            if (File.Exists(path))
+            {
+                kept = path + suffix;
+                if (move) File.Move(path, kept, overwrite: true);
+                else File.Copy(path, kept, overwrite: true);
+            }
+            // Przy odczycie z pominięciem wpisów kopia .bak jest wkrótce
+            // zastępowana plikiem głównym, więc odkładamy ją tylko przy przenoszeniu.
+            if (move && File.Exists(path + ".bak"))
+            {
+                File.Move(path + ".bak", path + ".bak" + suffix, overwrite: true);
+                kept ??= path + ".bak" + suffix;
+            }
+            return kept;
+        }
+        catch (Exception exception)
+        {
+            Log.Warning("Raporty", "Nie udało się odłożyć pliku kosztów własnych.", exception);
+            return null;
+        }
     }
 
     public string? ConsumeLoadWarning()

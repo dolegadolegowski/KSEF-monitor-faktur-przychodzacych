@@ -279,13 +279,21 @@ internal sealed class ReportMonth
     public int InvoiceCount { get; init; }
     public int CorrectionCount { get; init; }
     public int ForeignCurrencyInvoiceCount { get; init; }
+    // Costs, CostsByCategory, OtherCosts: wyłącznie faktury KSeF (brutto).
     public IReadOnlyDictionary<string, decimal> CostsByCategory { get; init; } = new Dictionary<string, decimal>();
+    // Koszty własne spoza KSeF aktywne w tym miesiącu. Są zawsze znane, ale nie
+    // uzupełniają brakujących faktur: bez pełnych danych KSeF dochód pozostaje nieznany.
+    public IReadOnlyList<ManualCost> ManualCosts { get; init; } = [];
+    public IReadOnlyDictionary<string, decimal> ManualCostsByKind { get; init; } = new Dictionary<string, decimal>();
+    public decimal ManualCostsTotal { get; init; }
     public IReadOnlyList<ReportSupplier> Suppliers { get; init; } = [];
     public IReadOnlyList<ReportDoctor> Doctors { get; init; } = [];
 
     public decimal DoctorCosts => CostsByCategory.TryGetValue(CostCategory.Doctors, out var value) ? value : 0m;
     public decimal OtherCosts => Costs - DoctorCosts;
-    public decimal? Income => Revenue is { } revenue && CostsKnown ? revenue - Costs : null;
+    // Wszystkie koszty miesiąca: faktury KSeF + koszty własne.
+    public decimal TotalCosts => Costs + ManualCostsTotal;
+    public decimal? Income => Revenue is { } revenue && CostsKnown ? revenue - TotalCosts : null;
     public decimal? Margin => Revenue is > 0 && Income is { } income ? income / Revenue.Value : null;
     public decimal? RevenuePerVisit => Revenue is { } revenue && VisitCount > 0 ? revenue / VisitCount : null;
     public DateOnly FirstDay => new(Year, Month, 1);
@@ -298,7 +306,9 @@ internal sealed class BusinessReport
 
     public decimal TotalRevenue => Months.Sum(month => month.Revenue ?? 0m);
     public int MonthsWithRevenue => Months.Count(month => month.Revenue is not null);
-    public decimal TotalCosts => Months.Where(month => month.CostsKnown).Sum(month => month.Costs);
+    // Suma kosztów (KSeF + własne) z miesięcy z pełnymi danymi KSeF.
+    public decimal TotalCosts => Months.Where(month => month.CostsKnown).Sum(month => month.TotalCosts);
+    public decimal TotalManualCosts => Months.Where(month => month.CostsKnown).Sum(month => month.ManualCostsTotal);
     public int MonthsWithCosts => Months.Count(month => month.CostsKnown);
     public decimal TotalDoctorCosts => Months.Where(month => month.CostsKnown).Sum(month => month.DoctorCosts);
 
@@ -329,7 +339,8 @@ internal static class BusinessReportCalculator
         IReadOnlyDictionary<string, string>? manualCategories,
         DateOnly today,
         IEnumerable<MyDrDoctorTurnover>? knownDoctors = null,
-        DateOnly costsCompleteFromMonth = default)
+        DateOnly costsCompleteFromMonth = default,
+        IReadOnlyList<ManualCost>? manualCosts = null)
     {
         ArgumentNullException.ThrowIfNull(invoices);
         ArgumentNullException.ThrowIfNull(myDrMonth);
@@ -375,7 +386,7 @@ internal static class BusinessReportCalculator
         foreach (var (month, summary) in summaries.OrderBy(pair => pair.Key))
         {
             invoicesByMonth.TryGetValue(month, out var monthInvoices);
-            months.Add(BuildMonth(month, monthInvoices ?? [], summary, classifications, month >= completeFrom, today));
+            months.Add(BuildMonth(month, monthInvoices ?? [], summary, classifications, month >= completeFrom, today, manualCosts));
         }
 
         return new BusinessReport { Months = months };
@@ -387,7 +398,8 @@ internal static class BusinessReportCalculator
         MyDrMonthSummary? summary,
         IReadOnlyDictionary<string, SellerClassification> classifications,
         bool costsKnown,
-        DateOnly today)
+        DateOnly today,
+        IReadOnlyList<ManualCost>? manualCosts)
     {
         var domestic = invoices
             .Where(invoice => string.Equals(invoice.Currency, BaseCurrency, StringComparison.OrdinalIgnoreCase))
@@ -460,6 +472,7 @@ internal static class BusinessReportCalculator
             .ToList();
 
         var currentMonth = new DateOnly(today.Year, today.Month, 1);
+        var activeManual = KsefMonitor.ManualCosts.ForMonth(manualCosts, month);
         return new ReportMonth
         {
             Year = month.Year,
@@ -476,6 +489,9 @@ internal static class BusinessReportCalculator
             CorrectionCount = domestic.Count(invoice => invoice.InvoiceType.StartsWith("Kor", StringComparison.OrdinalIgnoreCase)),
             ForeignCurrencyInvoiceCount = invoices.Count - domestic.Count,
             CostsByCategory = byCategory,
+            ManualCosts = activeManual,
+            ManualCostsByKind = KsefMonitor.ManualCosts.TotalsByKind(activeManual, month),
+            ManualCostsTotal = activeManual.Sum(cost => cost.Amount),
             Suppliers = supplierRows,
             Doctors = doctors
                 .OrderByDescending(item => item.Revenue)
@@ -496,7 +512,12 @@ internal static class BusinessReportCalculator
         {
             "Miesiąc", "Przychód MyDR brutto", "Koszty brutto", "Koszty netto", "VAT", "Koszty lekarzy",
             "Pozostałe koszty", "Dochód", "Marża %", "Wizyty", "Przychód na wizytę", "Faktury"
-        }.Concat(CostCategory.All.Select(category => "Kategoria: " + category))));
+        }.Concat(CostCategory.All.Select(category => "Kategoria: " + category))
+        // Nowe kolumny dopisujemy na końcu, aby nie przesuwać istniejących.
+        // „Koszty brutto” to nadal same faktury KSeF; dochód obejmuje też koszty własne.
+         .Concat(ManualCostKind.All.Select(kind => "Koszty własne: " + kind))
+         .Append("Koszty własne razem")
+         .Append("Koszty razem (KSeF + własne)")));
         foreach (var month in report.Months)
         {
             string Money(decimal? value) => value is { } amount ? amount.ToString("0.00", culture) : string.Empty;
@@ -520,6 +541,11 @@ internal static class BusinessReportCalculator
             };
             cells.AddRange(CostCategory.All.Select(category =>
                 Money(Cost(month.CostsByCategory.TryGetValue(category, out var value) ? value : 0m))));
+            // Koszty własne są znane zawsze; suma łączna tylko przy pełnych danych KSeF.
+            cells.AddRange(ManualCostKind.All.Select(kind =>
+                Money(month.ManualCostsByKind.TryGetValue(kind, out var value) ? value : 0m)));
+            cells.Add(Money(month.ManualCostsTotal));
+            cells.Add(Money(Cost(month.TotalCosts)));
             builder.AppendLine(string.Join(';', cells.Select(EscapeCsv)));
         }
         return builder.ToString();

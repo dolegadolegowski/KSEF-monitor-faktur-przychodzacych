@@ -6,7 +6,7 @@ Aktualny etap: działająca wersja `0.9.1`. Aplikacja łączy się wyłącznie z
 
 ## Zaimplementowane
 
-- zakładka `Raporty` z wykresem ostatnich miesięcy: przychód MyDR, koszty KSeF, dochód i marża, koszty od lekarzy oddzielone od pozostałych, wynik na lekarza, struktura kosztów, dostawcy z kategoriami i eksport CSV; okres 3 lub 6 miesięcy, a brakujące miesiące historii MyDR (do 6) można jednorazowo uzupełnić;
+- zakładka `Raporty` z wykresem ostatnich miesięcy: przychód MyDR, koszty ułożone w stos według kategorii (lekarze, materiały medyczne, lokal i media, usługi zewnętrzne, pozostałe, koszty własne) z możliwością ukrywania kategorii, dochód i marża, wynik na lekarza, struktura kosztów, koszty własne spoza KSeF (np. ZUS, podatki), dostawcy z kategoriami i eksport CSV; okres 3 lub 6 miesięcy, a brakujące miesiące historii MyDR (do 6) można jednorazowo uzupełnić;
 - lokalna wyszukiwarka, filtry NOWE/korekt/waluty i odrębna suma widocznych wyników;
 - zachowanie sortowania, zaznaczenia i przewinięcia listy przy odświeżeniu;
 - widoczne daty poprawnej aktualizacji KSeF i MyDR oraz komunikaty pustej listy;
@@ -221,6 +221,16 @@ Publiczny cennik API MyDR wskazuje limit bezpłatnego użycia poniżej 5000 zapy
 - szacunek kosztu uzupełniania historii i przeliczenia bieżącego miesiąca opiera się na średniej z pełnych miesięcy archiwum (bez bieżącego i niepełnych); gdy po pobraniu listy wizyt dokładny koszt jest wyraźnie wyższy od potwierdzonego, aplikacja pyta ponownie przed pobraniem usług.
 
 Przy ok. 550 prywatnych wizytach miesięcznie typowe zużycie to ok. 900–1 300 zapytań miesięcznie (codzienna synchronizacja i kilka ręcznych odświeżeń); jednorazowe uzupełnienie brakujących miesięcy historii kosztuje ok. 1 zapytanie na wykonaną wizytę tych miesięcy.
+
+## Raporty
+
+- słupek kosztów na wykresie jest stosem kategorii w stałej kolejności od osi: `Lekarze`, `Materiały medyczne`, `Lokal i media`, `Usługi zewnętrzne`, `Pozostałe (KSeF)` i na górze `Koszty własne` (kreskowane, bo nie pochodzą z faktur); kolory (paleta Okabe-Ito, czytelna przy daltonizmie) są wspólne dla wykresu, legendy i karty `Struktura kosztów`, a przychód ma osobny, zielony słupek;
+- pola w legendzie kosztów ukrywają lub pokazują wybraną kategorię (także klawiaturą — Tab i spacja); skala wykresu przelicza się, linia dochodu się nie zmienia, a wybór obowiązuje do zamknięcia aplikacji;
+- dymek miesiąca pokazuje przychód, kwotę każdej kategorii, koszty własne według rodzaju, koszty razem i dochód;
+- karta `Koszty własne (spoza KSeF)` pozwala dodać, edytować i usuwać koszty bez faktur w KSeF: nazwa, rodzaj (`ZUS i składki`, `Podatki`, `Wynagrodzenia`, `Leasing i raty`, `Inne koszty własne`), kwota brutto w zł (np. `1 800,50` albo `1800.50`), miesiąc oraz opcjonalne powtarzanie co miesiąc z miesiącem końcowym; edycja dotyczy wszystkich wystąpień, a usunięcie kosztu powtarzanego pozwala zakończyć go od wybranego miesiąca albo usunąć wszystkie wystąpienia;
+- koszty własne są wliczane do kosztów miesiąca, dochodu, marży, sum okresu, karty `Koszty` (z opisem „w tym koszty własne”) i do eksportu CSV (nowe kolumny na końcu: rodzaje kosztów własnych, ich suma i koszty razem; kolumna `Koszty brutto` nadal obejmuje tylko faktury KSeF); udział lekarzy pozostaje udziałem faktur lekarzy w przychodzie;
+- koszty własne nie zastępują brakujących faktur: w miesiącu bez pełnych danych KSeF są widoczne, ale koszty razem, dochód i marża pozostają nieznane;
+- koszty własne są zapisywane w `manual-costs.json` (atomowo, z kopią `.bak`); plik, którego nie da się odczytać, jest odkładany jako `manual-costs.json.corrupt-<data>` zamiast nadpisania, a przy chwilowej blokadzie pliku edycja jest wstrzymana do ponownego odczytu.
 
 ## Automatyczne aktualizacje
 
