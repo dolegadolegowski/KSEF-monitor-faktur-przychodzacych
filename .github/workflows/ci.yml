@@ -1,0 +1,41 @@
+name: Testy Windows
+
+# Testy uruchamiane przy każdym wypchnięciu gałęzi i pull requeście, aby błąd
+# wychodził od razu, a nie dopiero przy tagu wydania (tagi obsługuje release.yml).
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pobierz kod
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sprawdź spójność wersji projektu
+        shell: pwsh
+        run: .\scripts\check-project-version.ps1
+
+      - name: Skonfiguruj .NET 10
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.302
+
+      - name: Uruchom testy
+        run: dotnet run --project .\tests\KsefMonitor.SmokeTests\KsefMonitor.SmokeTests.csproj -c Release
+
+      - name: Sprawdź rzeczywisty układ WPF na Windows
+        run: dotnet run --project .\tests\KsefMonitor.UiTests\KsefMonitor.UiTests.csproj -c Release

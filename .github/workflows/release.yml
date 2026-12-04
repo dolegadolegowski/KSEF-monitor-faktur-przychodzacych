@@ -31,10 +31,9 @@ jobs:
             throw "Tag wydania musi mieć format vMAJOR.MINOR.PATCH."
           }
           $expectedVersion = $env:RELEASE_TAG.Substring(1)
-          $projectVersion = (Select-Xml -Path .\src\KsefMonitor\KsefMonitor.csproj -XPath '/Project/PropertyGroup/Version').Node.InnerText
-          if ($projectVersion -ne $expectedVersion) {
-            throw "Tag $env:RELEASE_TAG nie odpowiada wersji projektu $projectVersion."
-          }
+          # Skrypt sprawdza także AssemblyVersion (czyta ją aplikacja), FileVersion
+          # (weryfikuje ją aktualizator) i InformationalVersion.
+          .\scripts\check-project-version.ps1 -ExpectedVersion $expectedVersion
 
       - name: Skonfiguruj .NET 10
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0

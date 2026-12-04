@@ -2,10 +2,11 @@
 
 Desktopowa aplikacja Windows 11 do monitorowania faktur otrzymanych w Krajowym Systemie e-Faktur (KSeF API 2.0) oraz miesięcznego obrotu usług prywatnych z MyDR.
 
-Aktualny etap: działająca wersja `0.8.0`. Aplikacja łączy się wyłącznie z produkcyjnymi API KSeF (`https://api.ksef.mf.gov.pl/v2/`) i MyDR (`https://edm.mydr.pl/secure/ext_api/`) i nie udostępnia wyboru środowiska.
+Aktualny etap: działająca wersja `0.9.0`. Aplikacja łączy się wyłącznie z produkcyjnymi API KSeF (`https://api.ksef.mf.gov.pl/v2/`) i MyDR (`https://edm.mydr.pl/secure/ext_api/`) i nie udostępnia wyboru środowiska.
 
 ## Zaimplementowane
 
+- zakładka `Raporty` z wykresem ostatnich miesięcy: przychód MyDR, koszty KSeF, dochód i marża, koszty od lekarzy oddzielone od pozostałych, wynik na lekarza, struktura kosztów, dostawcy z kategoriami i eksport CSV; historia MyDR może zostać uzupełniona do 12 miesięcy;
 - lokalna wyszukiwarka, filtry NOWE/korekt/waluty i odrębna suma widocznych wyników;
 - zachowanie sortowania, zaznaczenia i przewinięcia listy przy odświeżeniu;
 - widoczne daty poprawnej aktualizacji KSeF i MyDR oraz komunikaty pustej listy;
@@ -20,7 +21,7 @@ Aktualny etap: działająca wersja `0.8.0`. Aplikacja łączy się wyłącznie z
 - przyrostowe zapytania `POST /invoices/query/metadata` dla `Subject2`;
 - synchronizacja po `PermanentStorage`, sortowanie rosnące, HWM, paginacja i deduplikacja po numerze KSeF;
 - automatyczne odświeżanie co 15 minut oraz przycisk ręcznego odświeżania z sekundowym odliczaniem;
-- lista bieżącego miesiąca i trzech poprzednich miesięcy;
+- lista faktur KSeF z ostatnich 12 miesięcy (bieżący i 11 poprzednich);
 - liczbowe sortowanie kwot brutto, również dla korekt ujemnych i wartości z separatorami tysięcy;
 - nagłówek `Faktury kosztowe` z miesięcznym podsumowaniem kwot brutto, oddzielnie dla każdej waluty;
 - nagłówek `Obrót MyDR` dla wybranego miesiąca;
@@ -28,7 +29,7 @@ Aktualny etap: działająca wersja `0.8.0`. Aplikacja łączy się wyłącznie z
 - osobne połączenie OAuth MyDR używające wyłącznie Client ID, Client Secret i Refresh Tokena;
 - dzienna synchronizacja MyDR według dnia w strefie Europe/Warsaw oraz ręczne wymuszenie w ustawieniach;
 - bezpieczna obsługa rotacji Refresh Tokena oraz przyrostowe przeliczanie nowych lub zmienionych wizyt we wszystkich czterech miesiącach;
-- trwały status `NOWA` i zielone podświetlenie całego wiersza, usuwane po pierwszym poprawnym wyświetleniu faktury;
+- oznaczenie `NOWA` i zielone podświetlenie całego wiersza widoczne tylko w dniu, w którym faktura pojawiła się w aplikacji (czas polski); znika też po otwarciu faktury;
 - pobieranie pełnego XML dopiero po otwarciu faktury, z tempem zgodnym z limitem API i automatycznym odświeżeniem podglądu po pobraniu;
 - wielostronicowy podgląd dokumentu w proporcjach A4 z danymi stron, tabelą pozycji, płatnością i podsumowaniem;
 - okno szczegółów: metadane, pozycje z ilością, jednostką, cenami i wartościami netto/brutto, VAT oraz rabatem, wszystkie pola i surowy XML;
@@ -45,7 +46,7 @@ Aktualny etap: działająca wersja `0.8.0`. Aplikacja łączy się wyłącznie z
 - zakładka `Dziennik` w ustawieniach z centralną redakcją tokenów, nagłówków Authorization, JWT i kluczy prywatnych;
 - tryb offline dla już zsynchronizowanych danych;
 - pojedyncza instancja aplikacji; ponowne uruchomienie przywraca istniejące okno z traya;
-- automatyczne sprawdzanie publicznego GitHub Release przy uruchomieniu i po otwarciu ustawień;
+- automatyczne sprawdzanie publicznego GitHub Release przy uruchomieniu, po otwarciu ustawień i okresowo w tle;
 - aktualizacja jednym kliknięciem z kontrolą wersji, rozmiaru, digestu GitHub i pliku SHA-256;
 - bezpieczna podmiana pojedynczego EXE po zamknięciu programu, automatyczny restart, health-check nowej wersji i rollback do kopii zapasowej po nieudanym starcie.
 
@@ -88,6 +89,8 @@ Zapisane sekrety nie są ponownie wyświetlane. Puste pola Client Secret i Refre
 ```powershell
 dotnet run --project .\tests\KsefMonitor.SmokeTests\KsefMonitor.SmokeTests.csproj
 ```
+
+Workflow `.github/workflows/ci.yml` uruchamia na Windows testy smoke, testy układu WPF i kontrolę spójności wersji przy każdym wypchnięciu gałęzi oraz pull requeście, więc błąd jest widoczny przed tagiem wydania.
 
 Test obejmuje:
 
@@ -157,7 +160,7 @@ Plików `.dat` nie da się odszyfrować na innym koncie Windows. Usunięcie fold
 
 ## Zachowanie synchronizacji
 
-- pierwsza synchronizacja zaczyna się od początku trzeciego poprzedniego miesiąca i automatycznie dzieli zakres na przylegające, dwumiesięczne okna zgodne z limitem API;
+- pierwsza synchronizacja zaczyna się od początku najstarszego widocznego miesiąca (historia 12 miesięcy) i automatycznie dzieli zakres na przylegające, dwumiesięczne okna zgodne z limitem API;
 - aktualizacja z wersji o krótszym zakresie automatycznie cofa HWM i jednorazowo uzupełnia brakującą historię;
 - dokumenty pobrane wyłącznie przez takie uzupełnienie historii nie wywołują zaległych oznaczeń `NOWA` ani powiadomień;
 - kolejne używają dokładnej wartości ostatniego HWM; błąd `21183` uruchamia bezpieczną odbudowę widocznego zakresu z deduplikacją po numerze KSeF;
@@ -192,7 +195,9 @@ Przy wolumenie wymagającym ponad 18 stron metadanych w jednej godzinie aplikacj
 - kolejne żądania danych MyDR są rozłożone w czasie (maksymalnie około 2/s), a postęp cache jest zapisywany co 25 nowych odczytów usług, aby błąd sieci lub 429 nie wymuszał powtarzania całej ukończonej części;
 - po HTTP 429 aplikacja zapisuje `Retry-After` i blokuje również ręczne ponowienie do końca wskazanej przerwy;
 - niepełna odpowiedź lub niepoprawna kwota przerywa nową migawkę, dzięki czemu ostatni poprawny wynik nie zostaje zastąpiony zaniżoną sumą;
-- po nieudanej automatycznej próbie kolejna odbędzie się następnego dnia; wcześniej można użyć ręcznego odświeżenia.
+- po nieudanej automatycznej próbie z chwilowej przyczyny aplikacja ponawia ją jeszcze tego samego dnia; w pozostałych przypadkach kolejna odbędzie się następnego dnia, a wcześniej można użyć ręcznego odświeżenia;
+- po wybudzeniu komputera ze snu terminy synchronizacji KSeF i MyDR są wyznaczane od nowa;
+- zakładka `Raporty` może jednorazowo uzupełnić historię MyDR do 12 miesięcy; starsze miesiące są przechowywane w lokalnym archiwum podsumowań i nie są kasowane przy zmianie tokena.
 
 Publiczny Swagger MyDR nie udostępnia jednego raportu „wykonana procedura — kwota brutto”. Endpoint ICD-9 procedur nie zawiera ceny, a pole `value` usługi przypiętej do wizyty nie jest w schemacie opisane wprost jako brutto. Cache wykorzystuje opisane przez MyDR pole `Visit.latest_modification` („data ostatniej modyfikacji danych wizyty”); wizyta bez tego pola jest zawsze pobierana ponownie. Dokumentacja nie gwarantuje wprost, że zmiana przypiętej usługi zawsze zmienia ten znacznik, dlatego ręczne odświeżenie wykonuje pełne przeliczenie. Aplikacja traktuje `value` jako końcową wartość brutto usługi — zgodnie z celem tego monitora — ale przed użyciem wyniku do rozliczeń księgowych należy porównać go z raportem kontrolnym MyDR i potwierdzić z dostawcą znaczenie pola oraz listę stanów.
 
@@ -202,7 +207,7 @@ Publiczny cennik API MyDR wskazuje limit bezpłatnego użycia poniżej 5000 zapy
 
 Repozytorium źródłowe i jedyny kanał aktualizacji: [KSEF-monitor-faktur-przychodzacych](https://github.com/dolegadolegowski/KSEF-monitor-faktur-przychodzacych).
 
-Wersja `0.6.0` jest pierwszą zawierającą aktualizator, dlatego przejście z `0.5.2` lub starszej wymaga jeszcze jednego ręcznego pobrania `KSeFMonitor.exe`. Każda kolejna stabilna wersja jest wykrywana automatycznie przy starcie aplikacji i po otwarciu ustawień. Gdy GitHub udostępni nowsze wydanie, obok numeru wersji pojawia się przycisk `Aktualizuj`; ten sam mechanizm jest dostępny w zakładce `Aktualizacje`.
+Wersja `0.6.0` jest pierwszą zawierającą aktualizator, dlatego przejście z `0.5.2` lub starszej wymaga jeszcze jednego ręcznego pobrania `KSeFMonitor.exe`. Każda kolejna stabilna wersja jest wykrywana automatycznie przy starcie aplikacji, po otwarciu ustawień oraz okresowo w tle, gdy aplikacja działa w trayu. Gdy GitHub udostępni nowsze wydanie, obok numeru wersji pojawia się przycisk `Aktualizuj`; ten sam mechanizm jest dostępny w zakładce `Aktualizacje`.
 
 Start aplikacji i otwarcie ustawień współdzielą pięciominutowy cache wyniku. Przycisk ręcznego sprawdzenia omija ten cache, ale zachowuje co najmniej minutę odstępu między zapytaniami, aby wielokrotne klikanie nie wyczerpywało publicznego limitu GitHub API.
 
@@ -222,6 +227,8 @@ Aktualizator:
 
 Jeżeli aplikacja znajduje się w katalogu bez prawa zapisu, automatyczna instalacja wyświetli prosty komunikat i pozostawi dotychczasowy EXE bez zmian. Wtedy należy pobrać plik ręcznie ze strony wydania. Dane KSeF i MyDR pozostają w `%LOCALAPPDATA%\KSeF Monitor` i nie są przenoszone ani usuwane przez aktualizator.
 
+Ustawienia i dane dostępowe — NIP i token KSeF, Client ID, Client Secret i Refresh Token MyDR — są zapisane w `%LOCALAPPDATA%\KSeF Monitor`, a nie obok pliku EXE, dlatego przetrwają każdą aktualizację i nie trzeba ich wprowadzać ponownie. Chwilowa blokada pliku (np. przez program antywirusowy tuż po restarcie) jest ponawiana, a nieczytelne poświadczenia nie są nadpisywane pustymi wartościami.
+
 Repozytorium musi mieć włączone **Immutable Releases** oraz zmienną Actions `IMMUTABLE_RELEASES_ENABLED=true`, ustawioną dopiero po włączeniu tej ochrony. Workflow dla tagów `vMAJOR.MINOR.PATCH` nie utworzy szkicu bez tego jednorazowego potwierdzenia. Następnie sprawdza zgodność wersji projektu, uruchamia testy jednostkowe oraz integracyjny test rzeczywistej podmiany i rollbacku, po czym buduje pojedynczy EXE. GitHub Release powstaje najpierw jako szkic, jego dwa assety są porównywane z lokalnym buildem, a dopiero zweryfikowany szkic staje się publicznym `latest`. Na końcu workflow niezależnie sprawdza faktyczną niezmienność wydania, poświadczenie GitHub Release, zgodność obu lokalnych assetów i publiczny endpoint używany przez aplikację. Aplikacja odrzuca wydanie, którego API GitHuba nie oznaczy jako niezmienne. Ponowne uruchomienie workflow bezpiecznie wznawia istniejący szkic, ale nigdy nie nadpisuje opublikowanego wydania.
 
 Jednorazowa konfiguracja repozytorium wykonywana przez właściciela po `gh auth login -h github.com`:
@@ -231,7 +238,7 @@ gh api --method PUT -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Ve
 gh variable set IMMUTABLE_RELEASES_ENABLED --repo dolegadolegowski/KSEF-monitor-faktur-przychodzacych --body true
 ```
 
-Nową wersję publikuje się przez zmianę `Version`, `AssemblyVersion` i `FileVersion`, commit oraz wypchnięcie odpowiadającego tagu, na przykład `v0.7.1`. Dopiero zakończony powodzeniem workflow udostępnia EXE aplikacji.
+Nową wersję publikuje się przez zmianę `Version`, `AssemblyVersion`, `FileVersion` i `InformationalVersion`, commit oraz wypchnięcie odpowiadającego tagu, na przykład `v0.9.0`. Skrypt `scripts\check-project-version.ps1` odrzuca wydanie, gdy którakolwiek z tych wartości nie zgadza się z tagiem — aplikacja odczytuje `AssemblyVersion`, a aktualizator sprawdza `FileVersion`, więc rozjazd powodowałby ciągłe proponowanie tej samej aktualizacji. Dopiero zakończony powodzeniem workflow udostępnia EXE aplikacji.
 
 ## Ważne przed wdrożeniem
 
