@@ -676,6 +676,16 @@ static void TestSellerKeywordBoundaries()
     Require(Category("Indywidualna Praktyka Lekarska Maria Nowak") == CostCategory.Doctors &&
             Category("Lekarze Rodzinni s.c.") == CostCategory.Doctors,
         "Praktyka lekarska nie jest rozpoznawana po słowie kluczowym.");
+    Require(Category("Medi-Hurt Materiały Medyczne Sp. z o.o.") == CostCategory.Medical &&
+            Category("Zaopatrzenie Medyczne Opatrunki s.c.") == CostCategory.Medical,
+        "Hurtownia materiałów medycznych nie trafia do kategorii medycznej.");
+    Require(Category("Biuro Rachunkowe Bilans s.c.") == CostCategory.Services &&
+            Category("Kancelaria Radcy Prawnego Jan Kos") == CostCategory.Services &&
+            Category("Eko-Utylizacja Odpadów Medycznych Sp. z o.o.") == CostCategory.Services &&
+            Category("InPost Sp. z o.o.") == CostCategory.Services,
+        "Usługi obce nie są rozpoznawane jako usługi zewnętrzne.");
+    Require(Category("Centrum Ochrony Zdrowia Sp. z o.o.") == CostCategory.Other,
+        "Nazwa przychodni bez słowa kluczowego usług trafia do usług zewnętrznych.");
 }
 
 static void TestMyDrMonthArchive()

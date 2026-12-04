@@ -1,5 +1,11 @@
 # Historia zmian
 
+## 0.9.1
+
+- Raporty rozpoznają usługi zewnętrzne (biuro rachunkowe, kancelaria, utylizacja odpadów, sprzątanie, kurierzy, informatyka i inne), które wcześniej trafiały do pozostałych kosztów.
+- Hurtownie i dostawcy materiałów medycznych, opatrunków oraz środków dezynfekcyjnych trafiają do kategorii `Materiały medyczne`.
+- Obrót MyDR w nagłówku, podziale na lekarzy i powiadomieniach jest zawsze w polskim formacie kwot (`24 310,00 PLN`), niezależnie od ustawień regionalnych Windows.
+
 ## 0.9.0
 
 - Oznaczenie `NOWA` i zielone podświetlenie są widoczne tylko w dniu (czasu polskiego), w którym faktura pojawiła się w aplikacji; następnego dnia znikają same, a wcześniej po otwarciu faktury.

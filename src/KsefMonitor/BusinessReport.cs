@@ -63,7 +63,19 @@ internal sealed class SellerClassifier
 
     private static readonly string[] MedicalKeywords =
     [
-        "FARMAC*", "APTEK*", "HURTOWNIA MEDYCZN*", "*MEDICAL*", "*PHARMA*", "LABORATORI*", "DIAGNOSTYK*", "SPRZET MEDYCZN*"
+        "FARMAC*", "APTEK*", "HURTOWNIA MEDYCZN*", "*MEDICAL*", "*PHARMA*", "LABORATORI*", "DIAGNOSTYK*", "SPRZET MEDYCZN*",
+        "MATERIALY MEDYCZN*", "ARTYKULY MEDYCZN*", "WYROBY MEDYCZN*", "ZAOPATRZENIE MEDYCZN*", "MATERIALY STOMATOLOGICZN*",
+        "MATERIALY OPATRUNKOW*", "OPATRUNK*", "SRODKI DEZYNFEKC*", "DEZYNFEKC*"
+    ];
+
+    // Usługi obce typowe dla przychodni. Bez ogólnych słów w rodzaju „OCHRONA”
+    // czy „CENTRUM”, które często występują w nazwach podmiotów leczniczych.
+    private static readonly string[] ServicesKeywords =
+    [
+        "BIURO RACHUNKOW*", "RACHUNKOW*", "KSIEGOW*", "BIURO KSIEGOW*", "DORADZTWO PODATKOW*", "DORADCA PODATKOW*",
+        "KANCELARI*", "RADCA PRAWN*", "ADWOKA*", "SPRZATA*", "UTRZYMANIE CZYSTOSCI", "PRALNI*", "UTYLIZAC*", "ODPADOW*",
+        "ODPADY", "STERYLIZAC*", "INFORMATYCZN*", "OPROGRAMOWANI*", "SOFTWARE", "HOSTING*", "SERWIS*", "MARKETING*",
+        "REKLAM*", "KURIER*", "POCZTA POLSKA", "INPOST", "DHL", "DPD", "SZKOLENI*", "BHP", "MEDYCYNA PRACY", "TLUMACZ*"
     ];
 
     // Operatorów Plus i Play rozpoznajemy po nazwach prawnych (POLKOMTEL, P4),
@@ -117,6 +129,8 @@ internal sealed class SellerClassifier
             return new SellerClassification(CostCategory.Medical, false, null, null);
         if (PremisesKeywords.Any(keyword => ContainsKeyword(name, keyword)))
             return new SellerClassification(CostCategory.Premises, false, null, null);
+        if (ServicesKeywords.Any(keyword => ContainsKeyword(name, keyword)))
+            return new SellerClassification(CostCategory.Services, false, null, null);
         return new SellerClassification(CostCategory.Other, false, null, null);
     }
 

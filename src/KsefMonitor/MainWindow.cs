@@ -1076,7 +1076,7 @@ internal sealed class MainWindow : Window
 
         var amountText = new TextBlock
         {
-            Text = $"{summary.GrossAmount:N2} PLN",
+            Text = FormatPln(summary.GrossAmount),
             FontSize = _monthLabel.FontSize,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromRgb(43, 55, 70)),
@@ -1096,7 +1096,7 @@ internal sealed class MainWindow : Window
             HorizontalContentAlignment = HorizontalAlignment.Center
         };
         AutomationProperties.SetName(amountTarget,
-            $"Obrót MyDR {summary.GrossAmount:N2} PLN. Pokaż podział według lekarza lub personelu.");
+            $"Obrót MyDR {FormatPln(summary.GrossAmount)}. Pokaż podział według lekarza lub personelu.");
         AutomationProperties.SetHelpText(amountTarget,
             "Najedź myszą albo ustaw fokus klawiaturą, aby zobaczyć miesięczny obrót poszczególnych osób.");
         ConfigureMyDrDoctorTurnoverPopup(amountTarget, summary, status);
@@ -1116,6 +1116,12 @@ internal sealed class MainWindow : Window
             });
 
     }
+
+    // Kwoty zawsze w formacie polskim („24 310,00”), niezależnie od ustawień
+    // regionalnych Windows — tak samo jak suma faktur w nagłówku.
+    private static readonly CultureInfo PolishCulture = CultureInfo.GetCultureInfo("pl-PL");
+
+    private static string FormatPln(decimal amount) => amount.ToString("N2", PolishCulture) + " PLN";
 
     private static Border BuildMyDrDoctorTurnoverPopupContent(
         MyDrMonthSummary summary,
@@ -1186,7 +1192,7 @@ internal sealed class MainWindow : Window
                 }, row, 0);
                 AddMyDrTooltipCell(table, new TextBlock
                 {
-                    Text = $"{doctor.GrossAmount:N2} PLN",
+                    Text = FormatPln(doctor.GrossAmount),
                     FontSize = 12.5,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = new SolidColorBrush(Color.FromRgb(31, 45, 61)),
@@ -1398,7 +1404,7 @@ internal sealed class MainWindow : Window
         {
             var invoice = notNotified[0];
             var seller = string.IsNullOrWhiteSpace(invoice.SellerName) ? invoice.SellerNip : invoice.SellerName;
-            ShowBalloon(BalloonKind.Invoice, target, 8000, "Nowa faktura w KSeF", $"{seller} — {invoice.GrossAmount:N2} {invoice.Currency}");
+            ShowBalloon(BalloonKind.Invoice, target, 8000, "Nowa faktura w KSeF", $"{seller} — {invoice.GrossAmount.ToString("N2", PolishCulture)} {invoice.Currency}");
         }
         else
         {
