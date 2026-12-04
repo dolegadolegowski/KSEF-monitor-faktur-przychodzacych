@@ -39,3 +39,21 @@ jobs:
 
       - name: Sprawdź rzeczywisty układ WPF na Windows
         run: dotnet run --project .\tests\KsefMonitor.UiTests\KsefMonitor.UiTests.csproj -c Release
+
+      # Zrzuty prawdziwego GUI z fikcyjnymi danymi do szybkiego podglądu zmian
+      # w interfejsie. Folder danych maszyny CI jest czyszczony, bo narzędzie
+      # odmawia pracy na istniejącej konfiguracji.
+      - name: Zrób zrzuty GUI
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA\KSeF Monitor" -ErrorAction SilentlyContinue
+          dotnet run --project .\tests\KsefMonitor.UiTests\KsefMonitor.UiTests.csproj -c Release -- --screenshots "$env:RUNNER_TEMP\zrzuty"
+
+      - name: Zapisz zrzuty GUI
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zrzuty-gui
+          path: ${{ runner.temp }}/zrzuty
+          retention-days: 7
+          if-no-files-found: ignore
