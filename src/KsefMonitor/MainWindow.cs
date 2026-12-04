@@ -36,8 +36,19 @@ internal sealed class MainWindow : Window
     private readonly TextBlock _freshness = new();
     private readonly TextBlock _emptyMessage = new();
     private string _ksefActivity = string.Empty;
-    private bool _ksefFailed;
     private bool _refreshingRows;
+    private readonly TabControl _tabs = new();
+    private readonly TabItem _invoicesTab = new() { Header = "Faktury" };
+    private readonly TabItem _reportsTab = new() { Header = "Raporty" };
+    private ReportsView? _reports;
+    private SettingsWindow? _settingsWindow;
+    private DateOnly _lastWarsawDate = MyDrDailySchedule.GetWarsawDate(DateTimeOffset.UtcNow);
+    private (DateTime Month, bool Compact)? _renderedMyDrSummaryKey;
+    private object? _statusSource;
+    private readonly DispatcherTimer _updateCheckTimer = new() { Interval = TimeSpan.FromHours(6) };
+    private string? _announcedUpdateVersion;
+    private int _configurationReloadAttempts;
+    private readonly DispatcherTimer _configurationReloadTimer = new();
     private WindowState _lastVisibleState = WindowState.Normal;
     private readonly TextBlock _monthLabel = new();
     private readonly TextBlock _ksefMonthSummary = new();
@@ -98,9 +109,17 @@ internal sealed class MainWindow : Window
         StateChanged += OnWindowStateChanged;
         _clock.Tick += (_, _) =>
         {
+            CheckDayRollover();
             UpdateSyncLabels();
             ExpireStatusIfNeeded();
         };
+        // Aplikacja działa tygodniami w trayu, więc nowe wydanie sprawdzamy
+        // także okresowo, a nie tylko przy starcie i w ustawieniach.
+        _updateCheckTimer.Tick += async (_, _) => await CheckForUpdatesInBackgroundAsync().ConfigureAwait(true);
+        _updateCheckTimer.Start();
+        _configurationReloadTimer.Tick += (_, _) => RetryConfigurationLoad();
+        Deactivated += (_, _) => HideMyDrDoctorTurnoverPopup();
+        LocationChanged += (_, _) => HideMyDrDoctorTurnoverPopup();
         _myDrPopupCloseTimer.Tick += (_, _) =>
         {
             _myDrPopupCloseTimer.Stop();
@@ -109,7 +128,7 @@ internal sealed class MainWindow : Window
         _clock.Start();
         SizeChanged += (_, e) =>
         {
-            if (e.WidthChanged && (e.PreviousSize.Width < 960) != (e.NewSize.Width < 960)) RefreshRows();
+            if (e.WidthChanged && (e.PreviousSize.Width == 0 || (e.PreviousSize.Width < 960) != (e.NewSize.Width < 960))) RefreshRows();
         };
         RefreshRows();
         ApplyUpdateUi(_updates.GetSnapshot());
@@ -317,8 +336,29 @@ internal sealed class MainWindow : Window
         _emptyMessage.IsHitTestVisible = false;
         Grid.SetRow(_emptyMessage, 1);
         listArea.Children.Add(_emptyMessage);
-        Grid.SetRow(listArea, 1);
-        root.Children.Add(listArea);
+        _invoicesTab.Content = listArea;
+        _reports = new ReportsView(_store, _synchronization, _myDrSynchronization, () => _displayMonth, month =>
+        {
+            _displayMonth = month;
+            RefreshRows();
+        });
+        _reportsTab.Content = _reports;
+        foreach (var tab in new[] { _invoicesTab, _reportsTab })
+        {
+            tab.Padding = new Thickness(16, 6, 16, 6);
+            tab.FontSize = 13;
+            tab.Cursor = Cursors.Hand;
+        }
+        _invoicesTab.ToolTip = "Lista faktur kosztowych z KSeF. Ctrl+1";
+        _reportsTab.ToolTip = "Przychody, koszty i dochód w ostatnich miesiącach. Ctrl+2";
+        _tabs.Items.Add(_invoicesTab);
+        _tabs.Items.Add(_reportsTab);
+        _tabs.Margin = new Thickness(16, 10, 16, 0);
+        _tabs.Padding = new Thickness(0);
+        _tabs.BorderThickness = new Thickness(0, 1, 0, 0);
+        _tabs.Background = Brushes.Transparent;
+        Grid.SetRow(_tabs, 1);
+        root.Children.Add(_tabs);
         var view = CollectionViewSource.GetDefaultView(_rows);
         view.SortDescriptions.Add(new SortDescription(nameof(InvoiceRow.IssueDateSortValue), ListSortDirection.Descending));
         view.SortDescriptions.Add(new SortDescription(nameof(InvoiceRow.StorageDateSortValue), ListSortDirection.Descending));
@@ -376,7 +416,9 @@ internal sealed class MainWindow : Window
         PreviewKeyDown += (_, e) =>
         {
             var key = e.Key == Key.System ? e.SystemKey : e.Key;
-            if (key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) { _search.Focus(); e.Handled = true; }
+            if (key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) { _tabs.SelectedItem = _invoicesTab; _search.Focus(); e.Handled = true; }
+            else if (key is Key.D1 or Key.NumPad1 && Keyboard.Modifiers == ModifierKeys.Control) { _tabs.SelectedItem = _invoicesTab; e.Handled = true; }
+            else if (key is Key.D2 or Key.NumPad2 && Keyboard.Modifiers == ModifierKeys.Control) { _tabs.SelectedItem = _reportsTab; e.Handled = true; }
             else if (key == Key.F5) { _ = RefreshManuallyAsync(); e.Handled = true; }
             else if (Keyboard.Modifiers == ModifierKeys.Alt && key is Key.Left or Key.Right)
             { ChangeMonth(key == Key.Left ? -1 : 1); e.Handled = true; }
@@ -395,6 +437,11 @@ internal sealed class MainWindow : Window
     {
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Otwórz", null, (_, _) => Dispatcher.Invoke(ShowFromTray));
+        menu.Items.Add("Raporty", null, (_, _) => Dispatcher.Invoke(() =>
+        {
+            ShowFromTray();
+            _tabs.SelectedItem = _reportsTab;
+        }));
         menu.Items.Add("Odśwież", null, (_, _) => Dispatcher.InvokeAsync(async () => await RefreshManuallyAsync().ConfigureAwait(true)));
         menu.Items.Add("Ustawienia", null, (_, _) => Dispatcher.Invoke(OpenSettings));
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -452,12 +499,93 @@ internal sealed class MainWindow : Window
         _synchronization.Start();
         _myDrSynchronization.Start();
         _ = CheckForUpdatesAtStartupAsync();
-        if (_store.ConsumeLoadWarning() is not null)
+        var loadWarning = _store.ConsumeLoadWarning();
+        if (loadWarning is not null)
             ShowStatus(new AppStatusMessage(
                 "Nie udało się wczytać części zapisanych danych. Aplikacja użyła bezpiecznej kopii lub ustawień domyślnych.",
                 StatusSeverity.Error));
         if (!_synchronization.IsConfigured)
-            Dispatcher.BeginInvoke(OpenSettings, DispatcherPriority.ApplicationIdle);
+        {
+            // Zapisany token istnieje, ale nie dał się teraz odczytać (np. plik
+            // chwilowo zablokowany tuż po aktualizacji). Nie każemy wpisywać
+            // danych od nowa — ponawiamy odczyt w tle.
+            if (_store.HasStoredToken() && System.IO.File.Exists(AppPaths.SettingsFile))
+            {
+                ShowStatus(new AppStatusMessage(
+                    "Nie udało się jeszcze odczytać zapisanych ustawień KSeF. Dane nie zostały usunięte — ponawiam odczyt…",
+                    StatusSeverity.Error));
+                _configurationReloadTimer.Interval = TimeSpan.FromSeconds(15);
+                _configurationReloadTimer.Start();
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(OpenSettings, DispatcherPriority.ApplicationIdle);
+            }
+        }
+    }
+
+    private void RetryConfigurationLoad()
+    {
+        _configurationReloadTimer.Stop();
+        _configurationReloadAttempts++;
+        _synchronization.UpdateConfiguration();
+        if (_synchronization.IsConfigured)
+        {
+            ShowStatus(new AppStatusMessage("Odczytano zapisane ustawienia KSeF."));
+            _store.Log.Info("Ustawienia", $"Odczytano ustawienia KSeF w próbie {_configurationReloadAttempts}.");
+            RefreshRows();
+            return;
+        }
+
+        if (_configurationReloadAttempts >= 3)
+        {
+            ShowStatus(new AppStatusMessage(
+                "Nie udało się odczytać zapisanego tokena KSeF. Uruchom aplikację ponownie albo sprawdź ustawienia.",
+                StatusSeverity.Error));
+            return;
+        }
+
+        _configurationReloadTimer.Interval = _configurationReloadAttempts == 1 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5);
+        _configurationReloadTimer.Start();
+    }
+
+    private async System.Threading.Tasks.Task CheckForUpdatesInBackgroundAsync()
+    {
+        try
+        {
+            await _updates.CheckForUpdatesAsync(force: false).ConfigureAwait(true);
+            var snapshot = _updates.GetSnapshot();
+            if (_reallyClose || !snapshot.HasAvailableUpdate || snapshot.AvailableRelease is not { } release) return;
+            var version = release.Version.ToString();
+            if (IsVisible || string.Equals(_announcedUpdateVersion, version, StringComparison.Ordinal)) return;
+            _announcedUpdateVersion = version;
+            _notifyIcon.ShowBalloonTip(8000, "Dostępna aktualizacja KSeF Monitor",
+                $"Wersja v{version} jest gotowa. Otwórz aplikację i kliknij „Aktualizuj”. Ustawienia i dane dostępowe zostaną zachowane.",
+                Forms.ToolTipIcon.Info);
+        }
+        catch (Exception exception)
+        {
+            _store.Log.Warning("Aktualizacja", "Nieoczekiwany błąd okresowego sprawdzania aktualizacji.", exception);
+        }
+    }
+
+    // Oznaczenie NOWA i bieżący miesiąc zależą od daty. Bez tego po północy
+    // lista pokazywałaby wczorajszy stan aż do kolejnej synchronizacji.
+    private void CheckDayRollover()
+    {
+        var today = MyDrDailySchedule.GetWarsawDate(DateTimeOffset.UtcNow);
+        if (today == _lastWarsawDate) return;
+        var previousMonth = new DateTime(_lastWarsawDate.Year, _lastWarsawDate.Month, 1);
+        _lastWarsawDate = today;
+        if (_displayMonth == previousMonth) _displayMonth = GetCurrentWarsawMonth();
+        _renderedMyDrSummaryKey = null;
+        RefreshRows();
+    }
+
+    internal void OnSystemResumed()
+    {
+        CheckDayRollover();
+        UpdateSyncLabels();
     }
 
     private async System.Threading.Tasks.Task CheckForUpdatesAtStartupAsync()
@@ -536,13 +664,32 @@ internal sealed class MainWindow : Window
     private void OpenSettings()
     {
         ShowFromTray();
+        // Menu traya nie jest blokowane przez okno modalne WPF — drugie okno
+        // ustawień mogłoby nadpisać zmiany pierwszego.
+        if (_settingsWindow is not null)
+        {
+            if (_settingsWindow.WindowState == WindowState.Minimized) _settingsWindow.WindowState = WindowState.Normal;
+            _settingsWindow.Activate();
+            return;
+        }
+
         var window = new SettingsWindow(_store, _synchronization, _myDrSynchronization, _updates) { Owner = this };
-        window.ShowDialog();
+        _settingsWindow = window;
+        try
+        {
+            window.ShowDialog();
+        }
+        finally
+        {
+            _settingsWindow = null;
+        }
         if (window.ConfigurationChanged)
         {
+            _configurationReloadTimer.Stop();
             ShowStatus(new AppStatusMessage("Ustawienia KSeF zapisane. Oczekiwanie na synchronizację…"));
             _synchronization.UpdateConfiguration();
         }
+        _renderedMyDrSummaryKey = null;
         RefreshRows();
     }
 
@@ -590,12 +737,9 @@ internal sealed class MainWindow : Window
                 ? selectedCurrency : "Wszystkie waluty";
         }
         _refreshingRows = false;
-        var items = snapshot
+        var now = DateTimeOffset.UtcNow;
+        var monthInvoices = snapshot
             .Where(x => x.IssueDate.Year == _displayMonth.Year && x.IssueDate.Month == _displayMonth.Month)
-            .OrderByDescending(x => x.IsNew)
-            .ThenByDescending(x => x.IssueDate)
-            .ThenByDescending(x => x.PermanentStorageDate)
-            .Select(x => new InvoiceRow { Source = x })
             .ToList();
 
         ApplyLocalFilters();
@@ -605,10 +749,10 @@ internal sealed class MainWindow : Window
             scroll.ScrollToVerticalOffset(verticalOffset);
             scroll.ScrollToHorizontalOffset(horizontalOffset);
         }, DispatcherPriority.Loaded);
-        var grossTotals = MonthlyInvoiceSummary.FormatGrossTotals(items.Select(item => item.Source));
-        var invoiceCounts = items.Count == 0
+        var grossTotals = MonthlyInvoiceSummary.FormatGrossTotals(monthInvoices);
+        var invoiceCounts = monthInvoices.Count == 0
             ? "Brak faktur"
-            : $"Faktury: {items.Count}  •  Nowe: {items.Count(x => x.Source.IsNew)}";
+            : $"Faktury: {monthInvoices.Count}  •  Nowe dziś: {monthInvoices.Count(x => x.IsNewAt(now))}";
         var grossValue = grossTotals.Replace("Łącznie brutto: ", string.Empty, StringComparison.Ordinal);
         _ksefMonthSummary.Inlines.Clear();
         _ksefMonthSummary.Inlines.Add(new Run("Faktury kosztowe: ")
@@ -624,10 +768,14 @@ internal sealed class MainWindow : Window
         });
         _ksefMonthSummary.Inlines.Add(new Run(ActualWidth > 0 && ActualWidth < 960 ? "" : $"  •  {invoiceCounts}") { FontSize = 12.5 });
         _ksefMonthSummary.ToolTip = $"{invoiceCounts}  •  {grossTotals}\nKwoty w różnych walutach są sumowane oddzielnie.";
-        RefreshMyDrSummary();
-        var allNewCount = snapshot.Count(x => x.IsNew);
-        _notifyIcon.Text = allNewCount == 0 ? "KSeF Monitor" : $"KSeF Monitor — nowe: {allNewCount}";
+        // Podsumowanie MyDR zależy tylko od miesiąca, szerokości okna i stanu
+        // MyDR. Przebudowa przy każdej zmianie KSeF zamykała czytany popup.
+        var myDrKey = (_displayMonth, ActualWidth > 0 && ActualWidth < 960);
+        if (_renderedMyDrSummaryKey != myDrKey) RefreshMyDrSummary();
+        var allNewCount = snapshot.Count(x => x.IsNewAt(now));
+        _notifyIcon.Text = allNewCount == 0 ? "KSeF Monitor" : $"KSeF Monitor — nowe dziś: {allNewCount}";
         UpdateSyncLabels();
+        _reports?.Invalidate();
     }
 
     private void ApplyLocalFilters()
@@ -660,7 +808,7 @@ internal sealed class MainWindow : Window
         var myDr = _myDrSynchronization.GetStatusSnapshot();
         var myDrDate = myDr.LastSuccessfulSyncUtc is { } md ? md.ToLocalTime().ToString("dd.MM HH:mm", CultureInfo.GetCultureInfo("pl-PL")) : "brak danych";
         _freshness.Text = $"KSeF: {lastSyncText.Replace("Ostatnie odświeżenie: ", "", StringComparison.Ordinal)}" +
-            (_ksefFailed ? " — ostatnia próba nieudana" : "") + $"  •  MyDR: {myDrDate}" +
+            (_synchronization.LastSyncFailed ? " — ostatnia próba nieudana" : "") + $"  •  MyDR: {myDrDate}" +
             (myDr.IsSynchronizing ? " — obliczanie…" : !myDr.IsConfigured ? " — nieskonfigurowany" :
                 !string.IsNullOrEmpty(myDr.LastError) ? " — ostatnia próba nieudana" : "");
 
@@ -785,17 +933,18 @@ internal sealed class MainWindow : Window
     private void OnStatusChanged(object? sender, AppStatusMessage status) =>
         Dispatcher.InvokeAsync(() =>
         {
-            if (ReferenceEquals(sender, _synchronization))
-            {
-                _ksefActivity = status.Text;
-                _ksefFailed = status.IsError;
-            }
-            ShowStatus(status);
+            if (ReferenceEquals(sender, _synchronization)) _ksefActivity = status.Text;
+            // Postęp MyDR nie może natychmiast zasłonić błędu KSeF (i odwrotnie):
+            // czerwony komunikat innego źródła pozostaje do swojego wygaśnięcia.
+            var otherSourceErrorVisible = _statusSource is not null && !ReferenceEquals(_statusSource, sender) &&
+                                          _status.Foreground == Brushes.Firebrick && _status.Text.Length > 0;
+            if (status.IsError || !otherSourceErrorVisible) ShowStatus(status, sender);
             UpdateSyncLabels();
         });
 
-    private void ShowStatus(AppStatusMessage status)
+    private void ShowStatus(AppStatusMessage status, object? source = null)
     {
+        _statusSource = source;
         _statusBanner.Apply(status, DateTimeOffset.UtcNow);
         _status.Text = status.Text;
         _status.Foreground = status.IsError ? Brushes.Firebrick : Brushes.DimGray;
@@ -810,6 +959,7 @@ internal sealed class MainWindow : Window
         _status.Text = string.Empty;
         _status.Foreground = Brushes.DimGray;
         _status.FontWeight = FontWeights.Normal;
+        _statusSource = null;
     }
 
     private void OnStateChanged(object? sender, EventArgs e) => Dispatcher.InvokeAsync(() =>
@@ -819,11 +969,16 @@ internal sealed class MainWindow : Window
     });
 
     private void OnMyDrStateChanged(object? sender, EventArgs e) =>
-        Dispatcher.InvokeAsync(RefreshMyDrSummary);
+        Dispatcher.InvokeAsync(() =>
+        {
+            RefreshMyDrSummary();
+            _reports?.Invalidate();
+        });
 
     private void RefreshMyDrSummary()
     {
         CloseMyDrDoctorTurnoverPopup();
+        _renderedMyDrSummaryKey = (_displayMonth, ActualWidth > 0 && ActualWidth < 960);
         var status = _myDrSynchronization.GetStatusSnapshot();
         var summary = _myDrSynchronization.GetMonthSummary(_displayMonth.Year, _displayMonth.Month);
         _myDrMonthSummary.Inlines.Clear();
@@ -1054,7 +1209,9 @@ internal sealed class MainWindow : Window
             Placement = PlacementMode.Bottom,
             VerticalOffset = 4,
             AllowsTransparency = true,
-            StaysOpen = false,
+            // StaysOpen=false przechwytuje mysz: popup migał i „zjadał” następne
+            // kliknięcie. Zamykanie obsługuje timer, Escape i dezaktywacja okna.
+            StaysOpen = true,
             PopupAnimation = PopupAnimation.Fade,
             Child = content
         };
@@ -1172,8 +1329,7 @@ internal sealed class MainWindow : Window
 
     private void OnNewInvoicesDiscovered(object? sender, IReadOnlyList<StoredInvoice> invoices) => Dispatcher.InvokeAsync(() =>
     {
-        var settings = _store.LoadSettings();
-        if (!settings.NotificationsEnabled) return;
+        if (!_synchronization.NotificationsEnabled) return;
         var notNotified = new List<StoredInvoice>();
         foreach (var discovered in invoices)
             if (_synchronization.TryGetInvoice(discovered.KsefNumber, out var current) &&
@@ -1237,6 +1393,8 @@ internal sealed class MainWindow : Window
         _reallyClose = true;
         SaveWindowPlacement();
         _clock.Stop();
+        _updateCheckTimer.Stop();
+        _configurationReloadTimer.Stop();
         CloseMyDrDoctorTurnoverPopup();
         _myDrPopupCloseTimer.Stop();
         _synchronization.StatusChanged -= OnStatusChanged;
