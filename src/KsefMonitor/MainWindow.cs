@@ -511,7 +511,7 @@ internal sealed class MainWindow : Window
             // Zapisany token istnieje, ale nie dał się teraz odczytać (np. plik
             // chwilowo zablokowany tuż po aktualizacji). Nie każemy wpisywać
             // danych od nowa — ponawiamy odczyt w tle.
-            if (_store.HasStoredToken() && System.IO.File.Exists(AppPaths.SettingsFile))
+            if (_synchronization.ConfigurationUnreadable || (_store.HasStoredToken() && System.IO.File.Exists(AppPaths.SettingsFile)))
             {
                 ShowStatus(new AppStatusMessage(
                     "Nie udało się jeszcze odczytać zapisanych ustawień KSeF. Dane nie zostały usunięte — ponawiam odczyt…",
