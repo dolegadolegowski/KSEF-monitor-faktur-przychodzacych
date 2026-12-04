@@ -9,9 +9,12 @@
 - Codzienna i ręczna synchronizacja MyDR przeliczają tylko bieżący i poprzedni miesiąc; starsze miesiące pozostają zamrożone w archiwum i nie są kasowane ani zerowane.
 - `Odśwież teraz` jest przyrostowe (korzysta z cache). Pełne, kontrolne przeliczenie to osobna, potwierdzana akcja `Przelicz bieżący miesiąc od nowa`, obejmująca wyłącznie bieżący miesiąc i pokazująca szacowany koszt.
 - Uzupełnianie historii MyDR w Raportach obejmuje najwyżej 6 miesięcy i pobiera tylko brakujące miesiące; gdy historia jest kompletna, przycisk znika i nie jest wysyłane żadne zapytanie. Okno potwierdzenia pokazuje szacowany koszt i bieżące zużycie.
-- Usługi wizyt archiwalnych nie są pobierane ponownie, a przejście między stanami wykonanymi (np. `Zakończona` → `Archiwalna`) w zamkniętych miesiącach korzysta z zapisanej kwoty.
-- Lista wizyt MyDR jest pobierana stronami po 500 (z bezpiecznym powrotem do 100); automatyczna synchronizacja listuje wizyty do wczoraj i ponawia niespójną listę najwyżej raz.
-- Licznik zapytań MyDR w bieżącym miesiącu (`mydr-usage.json`) widoczny w ustawieniach i w Raportach; automatyczna synchronizacja zatrzymuje się przy 4500, a ręczne operacje odmawiają powyżej 4800 zapytań.
+- Usługi wizyt archiwalnych nie są pobierane ponownie, a przejście rozliczonej wizyty (`Zakończona`/`Zamknięta`) do `Zamknięta` lub `Archiwalna` w zamkniętych miesiącach korzysta z zapisanej kwoty. Wyjście ze stanów `Do rozliczenia`/`Oczekuje na płatność` zawsze pobiera usługi ponownie, aby korekta przy rozliczeniu nie została zamrożona w archiwum.
+- Miesiąc policzony ostatni raz przed swoim końcem (np. aplikacja nie działała przez cały kolejny miesiąc) jest traktowany jako niepełny i może zostać uzupełniony z Raportów.
+- Uzupełnianie historii i przeliczenie bieżącego miesiąca nie zmieniają statusu `Ostatni sukces`/`Ostatni błąd` synchronizacji dziennej (np. nie ukrywają informacji o wstrzymanym pobieraniu).
+- Lista wizyt MyDR jest pobierana stronami po 500 (z bezpiecznym powrotem do 100 tylko przy jednoznacznym odrzuceniu rozmiaru i tylko do końca dnia); zmiana listy w trakcie stronicowania powoduje ponowienie w tym samym rozmiarze. Automatyczna synchronizacja listuje wizyty do wczoraj i ponawia niespójną listę najwyżej raz.
+- Licznik zapytań MyDR w bieżącym miesiącu (`mydr-usage.json`) widoczny w ustawieniach i w Raportach; automatyczna synchronizacja zatrzymuje się przy 4500, a ręczne operacje odmawiają powyżej 4800 zapytań. Chwilowo nieczytelny plik licznika nie jest zerowany — zapytania do MyDR czekają na jego poprawny odczyt.
+- `Przelicz bieżący miesiąc od nowa` najpierw zapisuje zmienione dane MyDR, więc szacowany koszt dotyczy konta, na którym przeliczenie się wykona.
 - Access Token MyDR jest przechowywany tylko w pamięci i używany ponownie przez kolejne operacje w czasie ważności, więc Refresh Token jest wymieniany rzadziej.
 
 ## 0.9.0

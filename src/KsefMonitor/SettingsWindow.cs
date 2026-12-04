@@ -976,6 +976,25 @@ internal sealed class SettingsWindow : Window
 
     private async Task RecomputeMyDrCurrentMonthAsync()
     {
+        // Najpierw zapisujemy dane z formularza: szacunek i potwierdzony koszt
+        // muszą dotyczyć konta (cache, archiwum), na którym przeliczenie
+        // faktycznie się wykona. Zapis wstrzymuje harmonogram do startu operacji.
+        if (!TrySaveMyDrSettings(restartScheduler: false, out var settingsChanged)) return;
+        var started = false;
+        try
+        {
+            started = await ConfirmAndRecomputeMyDrCurrentMonthAsync(settingsChanged).ConfigureAwait(true);
+        }
+        finally
+        {
+            // Operacja sama wznawia harmonogram; bez niej robimy to tutaj.
+            if (!started) _myDr.Start();
+        }
+    }
+
+    private async Task<bool> ConfirmAndRecomputeMyDrCurrentMonthAsync(bool settingsChanged)
+    {
+        if (settingsChanged) RefreshMyDrStatus();
         MyDrRequestEstimate estimate;
         try
         {
@@ -985,19 +1004,19 @@ internal sealed class SettingsWindow : Window
         {
             _store.Log.Error("Ustawienia MyDR", "Nie udało się oszacować kosztu przeliczenia miesiąca MyDR.", exception);
             SetMyDrActionStatus("Nie udało się przygotować przeliczenia. Spróbuj ponownie.", isError: true);
-            return;
+            return false;
         }
 
-        var usageLine = MyDrRequestBudget.FormatUsage(estimate.CurrentUsage);
+        var usageLine = estimate.UsageLine;
         if (!estimate.WithinManualLimit)
         {
             MessageBox.Show(
                 this,
-                MyDrRequestBudget.ManualRefusalMessage(estimate.CurrentUsage, estimate.EstimatedRequests) + "\n\n" + usageLine,
+                estimate.RefusalMessage + "\n\n" + usageLine,
                 "Przelicz bieżący miesiąc od nowa",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
-            return;
+            return false;
         }
 
         var answer = MessageBox.Show(
@@ -1010,23 +1029,30 @@ internal sealed class SettingsWindow : Window
             MessageBoxButton.YesNo,
             MessageBoxImage.Question,
             MessageBoxResult.No);
-        if (answer != MessageBoxResult.Yes) return;
+        if (answer != MessageBoxResult.Yes) return false;
 
         await RunMyDrManualOperationAsync(
             _myDr.RecomputeCurrentMonthAsync,
             "Przeliczanie bieżącego miesiąca MyDR…",
-            "Bieżący miesiąc MyDR został przeliczony od nowa.").ConfigureAwait(true);
+            "Bieżący miesiąc MyDR został przeliczony od nowa.",
+            alreadySavedChanged: settingsChanged).ConfigureAwait(true);
+        return true;
     }
 
+    // alreadySavedChanged != null: ustawienia zapisano już przed potwierdzeniem
+    // (wartość mówi, czy coś się zmieniło), więc nie zapisujemy ich ponownie.
     private async Task RunMyDrManualOperationAsync(
         Func<CancellationToken, Task> operation,
         string progressText,
-        string successText)
+        string successText,
+        bool? alreadySavedChanged = null)
     {
         CancellationTokenSource? timeout = null;
         try
         {
-            if (!TrySaveMyDrSettings(restartScheduler: false, out var changed)) return;
+            bool changed;
+            if (alreadySavedChanged is { } savedBefore) changed = savedBefore;
+            else if (!TrySaveMyDrSettings(restartScheduler: false, out changed)) return;
             if (changed) SetMyDrActionStatus("Dane zapisano. " + progressText, isError: false);
             else SetMyDrActionStatus(progressText, isError: false);
 
@@ -1140,8 +1166,9 @@ internal sealed class SettingsWindow : Window
             _myDrLastError.Text = string.IsNullOrWhiteSpace(status.LastError) ? "Brak" : SecretRedactor.Redact(status.LastError);
             _myDrLastError.Foreground = string.IsNullOrWhiteSpace(status.LastError) ? Brushes.DimGray : Brushes.Firebrick;
             var usage = _myDr.GetRequestUsage();
-            _myDrRequestUsage.Text = MyDrRequestBudget.FormatUsage(usage);
-            _myDrRequestUsage.Foreground = usage >= MyDrRequestBudget.AutomaticLimit ? Brushes.Firebrick : Brushes.DimGray;
+            var usageUnreadable = _myDr.IsRequestUsageUnreadable;
+            _myDrRequestUsage.Text = usageUnreadable ? MyDrRequestBudget.UsageUnreadableText : MyDrRequestBudget.FormatUsage(usage);
+            _myDrRequestUsage.Foreground = usageUnreadable || usage >= MyDrRequestBudget.AutomaticLimit ? Brushes.Firebrick : Brushes.DimGray;
             var busy = status.IsSynchronizing || _myDrCancellation is not null;
             SetMyDrBusy(busy);
             _myDrDeleteButton.IsEnabled = !busy && status.IsConfigured;

@@ -48,14 +48,23 @@ internal sealed class MyDrSynchronizationService : IDisposable
     private readonly object _usageGate = new();
     private MyDrRequestUsage? _requestUsage;
     private bool _usageSaveFailed;
+    // Plik licznika istnieje, ale nie dał się odczytać. Do czasu poprawnego
+    // odczytu nie wysyłamy zapytań ani nie zapisujemy licznika (jak przy
+    // nieczytelnej historii, _stateUnreadable): zapis od zera skasowałby
+    // prawdziwą wartość, a lokalne progi przestałyby chronić limit MyDR.
+    private bool _usageUnreadable;
+    private DateTimeOffset _usageReloadAfterUtc;
+    private static readonly TimeSpan UnreadableUsageRetryInterval = TimeSpan.FromMinutes(1);
     // Access Token wyłącznie w pamięci, przypięty do wersji konfiguracji.
     // Blokada najbardziej wewnętrzna: pod nią nie bierzemy innych blokad.
     private readonly object _accessTokenGate = new();
     private MyDrAccessTokenLease? _reusableAccessToken;
     private int _reusableAccessTokenConfigurationVersion = -1;
     private Guid _reusableAccessTokenConnectionId;
-    // Rozmiar strony listy wizyt; spada do 100, jeśli MyDR odrzuci większy.
-    private int _listingPageSize = MyDrApiClient.PreferredPageSize;
+    // Dzień (DayNumber, czas polski), w którym MyDR odrzucił stronę 500; 0 =
+    // brak. Mniejsza strona obowiązuje tylko do końca tego dnia: aplikacja
+    // działa tygodniami, a stałe 100 to ok. 5× więcej stron listy z limitu.
+    private int _reducedPageSizeDay;
     // Ponowienia automatycznej próby w tym samym dniu po chwilowym błędzie
     // (brak sieci po wybudzeniu, 5xx, przekroczony czas). Bez nich nieudana
     // próba o 00:05 zostawiała brak danych aż do następnego dnia.
@@ -68,6 +77,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
     // historii uda się odczytać przy kolejnej próbie synchronizacji.
     private MyDrState _state;
     private int _stateUnreadable;
+    // Błąd zapisany przez uzupełnianie historii lub przeliczenie bieżącego
+    // miesiąca (pod _stateGate). Ich sukces kasuje tylko ten błąd, a nie np.
+    // informację o wstrzymanym pobieraniu dziennym.
+    private string? _sideOperationError;
     // Wymianę tokena ogranicza tylko jej własny limit czasu, więc przy zamykaniu
     // czekamy na nią dłużej niż ten limit. Razem z krótkim oczekiwaniem na
     // zakończenie synchronizacji to wciąż mniej niż 60 s pomocnika aktualizacji.
@@ -91,7 +104,12 @@ internal sealed class MyDrSynchronizationService : IDisposable
         _store = store;
         _log = store.Log;
         _credentials = store.LoadMyDrCredentials();
-        _requestUsage = store.LoadMyDrRequestUsage();
+        _requestUsage = store.LoadMyDrRequestUsage(out _usageUnreadable);
+        if (_usageUnreadable)
+        {
+            _usageReloadAfterUtc = DateTimeOffset.UtcNow.Add(UnreadableUsageRetryInterval);
+            _log.Warning("MyDR", "Plik licznika zapytań MyDR istnieje, ale nie został odczytany. Zapytania do MyDR są wstrzymane do czasu poprawnego odczytu.");
+        }
         Volatile.Write(ref _isConfigured, _credentials is { IsConfigured: true } ? 1 : 0);
         _state = store.LoadMyDrState(out var stateUnreadable);
         if (stateUnreadable)
@@ -355,9 +373,40 @@ internal sealed class MyDrSynchronizationService : IDisposable
 
     // Liczba żądań HTTP wysłanych przez tę aplikację do MyDR w bieżącym
     // miesiącu kalendarzowym (czas polski), łącznie z logowaniem i ponowieniami.
-    public int GetRequestUsage()
+    // Gdy pliku licznika nie da się odczytać, zwraca próg ręcznych operacji:
+    // automatyczne pobieranie i ręczne operacje są wtedy wstrzymane.
+    public int GetRequestUsage() => GetRequestUsage(forceReload: false);
+
+    private int GetRequestUsage(bool forceReload)
     {
-        lock (_usageGate) return CurrentUsageLocked(DateTimeOffset.UtcNow);
+        lock (_usageGate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            TryReloadUnreadableUsageLocked(now, forceReload);
+            return CurrentUsageLocked(now);
+        }
+    }
+
+    public bool IsRequestUsageUnreadable
+    {
+        get
+        {
+            lock (_usageGate) return _usageUnreadable;
+        }
+    }
+
+    private void TryReloadUnreadableUsageLocked(DateTimeOffset utcNow, bool force)
+    {
+        if (!_usageUnreadable || !force && utcNow < _usageReloadAfterUtc) return;
+        var loaded = _store.LoadMyDrRequestUsage(out var unreadable);
+        if (unreadable)
+        {
+            _usageReloadAfterUtc = utcNow.Add(UnreadableUsageRetryInterval);
+            return;
+        }
+        _requestUsage = MyDrRequestUsage.Newer(_requestUsage, loaded);
+        _usageUnreadable = false;
+        _log.Info("MyDR", "Odczytano licznik zapytań MyDR. Zapytania do MyDR zostały wznowione.");
     }
 
     public IReadOnlyList<DateOnly> GetMissingHistoryMonths()
@@ -381,7 +430,11 @@ internal sealed class MyDrSynchronizationService : IDisposable
             plan = CreatePlan(mode, today, _state);
             estimate = EstimatePlanCost(plan, _state, tokenCost);
         }
-        return new MyDrRequestEstimate(plan.Ranges.SelectMany(range => range.Months).ToList(), estimate, GetRequestUsage());
+        var usage = GetRequestUsage();
+        return new MyDrRequestEstimate(plan.Ranges.SelectMany(range => range.Months).ToList(), estimate, usage)
+        {
+            UsageUnreadable = IsRequestUsageUnreadable
+        };
     }
 
     public Task CancelCurrentSynchronizationAsync()
@@ -502,7 +555,26 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 return 0;
             }
 
-            var usageAtStart = GetRequestUsage();
+            var usageAtStart = GetRequestUsage(forceReload: true);
+            if (IsRequestUsageUnreadable)
+            {
+                // Nieznany licznik: nie wysyłamy nic, aż plik da się odczytać.
+                const string unreadableMessage = MyDrRequestBudget.UsageUnreadableMessage;
+                _log.Warning("MyDR", "Pominięto operację MyDR: nie odczytano pliku licznika zapytań.");
+                SetStatus(unreadableMessage, StatusSeverity.Error);
+                if (manual) throw new MyDrRequestBudgetException(unreadableMessage, isAutomaticStop: false);
+                TryRecordError(configurationVersionAtStart, unreadableMessage);
+                // Jak przy nieczytelnej historii: bez oznaczenia dnia harmonogram
+                // ponawiałby próbę w pętli. Kolejny odczyt za pół godziny.
+                var retryNow = DateTimeOffset.UtcNow;
+                lock (_stateGate) _state.LastCheckLocalDate = today;
+                lock (_scheduleGate)
+                {
+                    _sameDayRetryAtUtc = retryNow + UnreadableStateRetryInterval;
+                    _sameDayRetryDate = today;
+                }
+                return 0;
+            }
             if (mode == MyDrSyncMode.Automatic && usageAtStart >= MyDrRequestBudget.AutomaticLimit)
             {
                 // Dzień oznaczamy jako sprawdzony, aby harmonogram nie ponawiał
@@ -523,13 +595,18 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 throw new MyDrRequestBudgetException(
                     MyDrRequestBudget.ManualRefusalMessage(usageAtStart, estimatedRequests), isAutomaticStop: false);
 
-            WithCurrentState(configurationVersionAtStart, () =>
-            {
-                if (countsAsDailyCheck) _state.LastCheckLocalDate = today;
-                _state.LastAttemptUtc = DateTimeOffset.UtcNow;
-                _state.LastError = string.Empty;
-                _store.SaveMyDrState(_state);
-            }, syncToken);
+            // Status „Ostatnia próba/sukces/błąd” opisuje okno dzienne (bieżący +
+            // poprzedni miesiąc). Uzupełnianie historii i przeliczenie bieżącego
+            // miesiąca go nie zmieniają: inaczej np. komunikat o wstrzymaniu
+            // dziennego pobierania zniknąłby, choć bieżące kwoty są nieaktualne.
+            if (countsAsDailyCheck)
+                WithCurrentState(configurationVersionAtStart, () =>
+                {
+                    _state.LastCheckLocalDate = today;
+                    _state.LastAttemptUtc = DateTimeOffset.UtcNow;
+                    _state.LastError = string.Empty;
+                    _store.SaveMyDrState(_state);
+                }, syncToken);
 
             var apiRetryAt = WithCurrentState(configurationVersionAtStart, () =>
             {
@@ -543,7 +620,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             if (apiRetryAt is { } retryAt)
             {
                 var message = $"MyDR poprosił o przerwę w wysyłaniu zapytań. Spróbuj ponownie po {retryAt.ToLocalTime():HH:mm}.";
-                TryRecordError(configurationVersionAtStart, message);
+                TryRecordError(configurationVersionAtStart, message, !countsAsDailyCheck);
                 SetStatus(message, StatusSeverity.Error);
                 if (manual)
                     throw new MyDrApiException(
@@ -573,7 +650,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 reusableAccessToken: TakeReusableAccessToken(configurationVersionAtStart, connectionId),
                 beforeRequest: () => ConsumeRequest(requestLimit, isAutomatic: !manual))
             {
-                ListingPageSize = Volatile.Read(ref _listingPageSize)
+                ListingPageSize = ListingPageSizeFor(today)
             };
             lock (_lifecycleGate) _activeApiClient = client;
             // Bez jawnego logowania: klient wymienia Refresh Token leniwie, tylko
@@ -592,7 +669,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                     if (!allVisits.TryAdd(visit.Id, visit))
                         throw new MyDrApiException("MyDR zwrócił tę samą wizytę więcej niż jeden raz.");
             }
-            Volatile.Write(ref _listingPageSize, client.ListingPageSize);
+            RememberListingPageSize(today, client.ListingPageSize);
 
             var oldCache = WithCurrentState(configurationVersionAtStart, () =>
                 _state.Visits.ToDictionary(pair => pair.Key, pair => pair.Value.Snapshot()), syncToken);
@@ -695,10 +772,20 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 var retentionStart = currentMonth.AddMonths(-(ArchivedMonthsRetention - 1));
                 candidate.Visits = MyDrVisitCacheMerge.Merge(candidate.Visits, newCache, plan.Ranges, retentionStart);
                 candidate.Months = MyDrMonthArchive.Merge(candidate.Months, summaries, retentionStart);
-                candidate.LastSuccessfulSyncUtc = completedAtUtc;
                 candidate.ApiBlockedUntilUtc = null;
-                candidate.LastError = string.Empty;
+                if (countsAsDailyCheck)
+                {
+                    candidate.LastSuccessfulSyncUtc = completedAtUtc;
+                    candidate.LastError = string.Empty;
+                }
+                else if (_sideOperationError is { } ownError &&
+                         string.Equals(candidate.LastError, ownError, StringComparison.Ordinal))
+                {
+                    // Operacja poboczna kasuje wyłącznie błąd, który sama zapisała.
+                    candidate.LastError = string.Empty;
+                }
                 _store.SaveMyDrState(candidate);
+                _sideOperationError = null;
 
                 // Stan widoczny dla UI zmieniamy dopiero po trwałym zapisie
                 // kompletnej migawki. Błąd dysku zachowuje poprzednie kwoty.
@@ -735,7 +822,9 @@ internal sealed class MyDrSynchronizationService : IDisposable
             // Lokalny limit zapytań: łagodne zatrzymanie. Postęp cache zapisuje
             // blok finally, ostatnie kompletne kwoty pozostają bez zmian, a
             // automatyczna próba nie jest ponawiana tego samego dnia.
-            _log.Warning("MyDR", $"Zatrzymano operację MyDR ze względu na limit zapytań ({GetRequestUsage()}/{MyDrRequestBudget.MonthlyQuota}).");
+            _log.Warning("MyDR", IsRequestUsageUnreadable
+                ? "Zatrzymano operację MyDR: nie odczytano pliku licznika zapytań."
+                : $"Zatrzymano operację MyDR ze względu na limit zapytań ({GetRequestUsage()}/{MyDrRequestBudget.MonthlyQuota}).");
             if (!manual) TryRecordError(configurationVersionAtStart, exception.Message);
             SetStatus(exception.Message, StatusSeverity.Error);
             if (manual) throw;
@@ -749,7 +838,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 (apiException.StatusCode == HttpStatusCode.TooManyRequests ||
                  apiException.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero))
                 RecordApiBlock(configurationVersionAtStart, apiException.RetryAfter);
-            TryRecordError(configurationVersionAtStart, message);
+            TryRecordError(configurationVersionAtStart, message, sideOperation: mode is MyDrSyncMode.HistoryFill or MyDrSyncMode.RecomputeCurrentMonth);
             SetStatus(message, StatusSeverity.Error);
             if (manual) throw;
             PlanSameDayRetry(exception);
@@ -816,7 +905,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
     {
         if (plan.Ranges.Count == 0) return 0;
         var averageVisits = MyDrRequestEstimator.AverageVisitsPerMonth(state.Months.Values);
-        var pageSize = Volatile.Read(ref _listingPageSize);
+        var pageSize = ListingPageSizeFor(MyDrDailySchedule.GetWarsawDate(DateTimeOffset.UtcNow));
         var estimate = tokenCost;
         foreach (var range in plan.Ranges)
         {
@@ -847,8 +936,27 @@ internal sealed class MyDrSynchronizationService : IDisposable
         return estimate;
     }
 
+    private int ListingPageSizeFor(DateOnly today) =>
+        Volatile.Read(ref _reducedPageSizeDay) == today.DayNumber
+            ? MyDrApiClient.LegacyPageSize
+            : MyDrApiClient.PreferredPageSize;
+
+    private void RememberListingPageSize(DateOnly today, int usedPageSize)
+    {
+        if (usedPageSize >= MyDrApiClient.PreferredPageSize)
+        {
+            Volatile.Write(ref _reducedPageSizeDay, 0);
+            return;
+        }
+        if (Interlocked.Exchange(ref _reducedPageSizeDay, today.DayNumber) != today.DayNumber)
+            _log.Warning("MyDR", FormattableString.Invariant(
+                $"MyDR odrzucił stronę listy wizyt o rozmiarze {MyDrApiClient.PreferredPageSize}. Do końca dnia lista jest pobierana stronami po {usedPageSize}; jutro aplikacja ponowi próbę z {MyDrApiClient.PreferredPageSize}."));
+    }
+
     private int CurrentUsageLocked(DateTimeOffset utcNow) =>
-        _requestUsage?.CountFor(MyDrRequestBudget.MonthKeyFor(utcNow)) ?? 0;
+        _usageUnreadable
+            ? Math.Max(MyDrRequestBudget.ManualLimit, _requestUsage?.CountFor(MyDrRequestBudget.MonthKeyFor(utcNow)) ?? 0)
+            : _requestUsage?.CountFor(MyDrRequestBudget.MonthKeyFor(utcNow)) ?? 0;
 
     // Wywoływane przez klienta tuż przed każdym żądaniem HTTP do MyDR. Licznik
     // jest zapisywany od razu (atomowo), aby restart aplikacji go nie zerował.
@@ -857,6 +965,9 @@ internal sealed class MyDrSynchronizationService : IDisposable
         lock (_usageGate)
         {
             var now = DateTimeOffset.UtcNow;
+            TryReloadUnreadableUsageLocked(now, force: true);
+            if (_usageUnreadable)
+                throw new MyDrRequestBudgetException(MyDrRequestBudget.UsageUnreadableMessage, isAutomatic);
             var month = MyDrRequestBudget.MonthKeyFor(now);
             var current = _requestUsage?.CountFor(month) ?? 0;
             if (current >= limit)
@@ -1079,7 +1190,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             return true;
         }, cancellationToken);
 
-    private void TryRecordError(int configurationVersion, string message)
+    private void TryRecordError(int configurationVersion, string message, bool sideOperation = false)
     {
         if (configurationVersion < 0) return;
         lock (_configurationGate)
@@ -1088,6 +1199,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
             lock (_stateGate)
             {
                 _state.LastError = message;
+                _sideOperationError = sideOperation ? message : null;
                 // Zastępczy pusty stan nie może nadpisać nieodczytanej historii.
                 if (Volatile.Read(ref _stateUnreadable) != 0) return;
                 try

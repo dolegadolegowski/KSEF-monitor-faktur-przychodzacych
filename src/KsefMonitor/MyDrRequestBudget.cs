@@ -30,6 +30,11 @@ internal static class MyDrRequestBudget
         FormattableString.Invariant(
             $"Wstrzymano automatyczne pobieranie MyDR: w tym miesiącu wysłano już {currentUsage} z {MonthlyQuota} zapytań (próg {AutomaticLimit}). Ostatnie kwoty pozostają bez zmian; pobieranie wznowi się w przyszłym miesiącu.");
 
+    public const string UsageUnreadableMessage =
+        "Nie udało się odczytać licznika zapytań MyDR (mydr-usage.json). Aby nie przekroczyć bezpłatnego limitu, zapytania do MyDR są wstrzymane do czasu poprawnego odczytu pliku. Dane nie zostały usunięte; aplikacja ponowi odczyt automatycznie.";
+
+    public const string UsageUnreadableText = "Licznik zapytań MyDR jest chwilowo nieczytelny — zapytania wstrzymane";
+
     public static string MonthKeyFor(DateTimeOffset utcNow, TimeZoneInfo? timeZone = null)
     {
         var date = MyDrDailySchedule.GetWarsawDate(utcNow, timeZone);
@@ -40,8 +45,14 @@ internal static class MyDrRequestBudget
 // Szacunek kosztu ręcznej operacji pokazywany przed jej potwierdzeniem.
 internal sealed record MyDrRequestEstimate(IReadOnlyList<DateOnly> Months, int EstimatedRequests, int CurrentUsage)
 {
+    // Plik licznika nieczytelny: operacja jest wstrzymana niezależnie od szacunku.
+    public bool UsageUnreadable { get; init; }
     public bool IsNeeded => Months.Count > 0;
-    public bool WithinManualLimit => !MyDrRequestBudget.WouldExceedManualLimit(CurrentUsage, EstimatedRequests);
+    public bool WithinManualLimit => !UsageUnreadable && !MyDrRequestBudget.WouldExceedManualLimit(CurrentUsage, EstimatedRequests);
+    public string UsageLine => UsageUnreadable ? MyDrRequestBudget.UsageUnreadableText : MyDrRequestBudget.FormatUsage(CurrentUsage);
+    public string RefusalMessage => UsageUnreadable
+        ? MyDrRequestBudget.UsageUnreadableMessage
+        : MyDrRequestBudget.ManualRefusalMessage(CurrentUsage, EstimatedRequests);
 }
 
 internal sealed class MyDrRequestBudgetException : Exception
@@ -135,7 +146,8 @@ internal static class MyDrHistoryPlanner
     public static IReadOnlyList<DateOnly> GetMissingMonths(
         IReadOnlyDictionary<string, MyDrMonthSummary> months,
         DateOnly today,
-        int monthsBack)
+        int monthsBack,
+        TimeZoneInfo? timeZone = null)
     {
         ArgumentNullException.ThrowIfNull(months);
         ArgumentOutOfRangeException.ThrowIfNegative(monthsBack);
@@ -145,10 +157,24 @@ internal static class MyDrHistoryPlanner
         {
             var month = currentMonth.AddMonths(-offset);
             if (!months.TryGetValue(MyDrMonthKey.Create(month.Year, month.Month), out var summary) ||
-                summary is null || !summary.DoctorBreakdownAvailable)
+                summary is null || !summary.DoctorBreakdownAvailable ||
+                offset > 0 && IsComputedBeforeMonthEnded(summary, month, timeZone))
                 result.Add(month);
         }
         return result;
+    }
+
+    // Okno dzienne obejmuje tylko bieżący i poprzedni miesiąc, więc miesiąc M
+    // jest ostatni raz przeliczany w M+1. Jeśli aplikacja nie działała przez
+    // cały M+1 (np. urlop), podsumowanie M zostałoby zamrożone w stanie z
+    // ostatniego uruchomienia w M — bez późniejszych wizyt i rozliczeń.
+    // Takie podsumowanie (policzone przed końcem miesiąca) traktujemy jak
+    // brakujące; uzupełnienie korzysta z cache wizyt, więc kosztuje głównie
+    // strony listy.
+    private static bool IsComputedBeforeMonthEnded(MyDrMonthSummary summary, DateOnly month, TimeZoneInfo? timeZone)
+    {
+        var lastDay = month.AddMonths(1).AddDays(-1);
+        return MyDrDailySchedule.GetWarsawDate(summary.UpdatedAtUtc, timeZone) <= lastDay;
     }
 
     // Brakujące miesiące łączymy w ciągłe zakresy: jedno stronicowane zapytanie

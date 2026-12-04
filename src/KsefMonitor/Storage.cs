@@ -898,12 +898,17 @@ internal sealed class AppStore
 
     // Odczyt licznika zapytań MyDR. Plik główny i .bak są czytane niezależnie,
     // a wygrywa nowszy odczyt: uszkodzenie jednego z nich nie zeruje licznika.
-    // Brak obu plików (lub oba nieczytelne) oznacza start od zera.
-    public MyDrRequestUsage? LoadMyDrRequestUsage()
+    // Brak plików albo uszkodzona treść bez poprawnej kopii = start od zera.
+    // unreadable = plik istnieje, ale nie dał się przeczytać (blokada
+    // antywirusa, uprawnienia), a druga kopia nie dała poprawnego licznika.
+    // Wtedy NIE wolno zaczynać od zera: pierwszy zapis nadpisałby prawdziwy
+    // licznik i jego kopię .bak.
+    public MyDrRequestUsage? LoadMyDrRequestUsage(out bool unreadable)
     {
         lock (_gate)
         {
             MyDrRequestUsage? result = null;
+            var anyReadFailure = false;
             foreach (var path in new[] { AppPaths.MyDrUsageFile, AppPaths.MyDrUsageFile + ".bak" })
             {
                 try
@@ -916,9 +921,13 @@ internal sealed class AppStore
                 }
                 catch (Exception exception)
                 {
+                    anyReadFailure = true;
                     Log.Warning("MyDR", "Nie odczytano licznika zapytań MyDR.", exception);
                 }
             }
+            // Bez poprawnej kopii i z choć jednym plikiem nieodczytanym nie wiemy,
+            // czy prawdziwy licznik nie jest wysoki — traktujemy go jako nieznany.
+            unreadable = result is null && anyReadFailure;
             return result;
         }
     }

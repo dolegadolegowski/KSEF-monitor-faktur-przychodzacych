@@ -28,6 +28,7 @@ internal static class MyDrBudgetSmokeTests
     {
         await TestPageSizeAndRequestHookAsync(require);
         await TestPageSizeFallbackAsync(require);
+        await TestListingRaceKeepsPageSizeAsync(require);
         await TestAccessTokenReuseAsync(require);
         await TestBudgetHookStopsBeforeSendingAsync(require);
     }
@@ -98,6 +99,31 @@ internal static class MyDrBudgetSmokeTests
         require(MyDrVisitCachePolicy.Decide(Visit(oldDate, "Zakończona", "m2"), oldDate, Cached(oldDate, "Zaplanowana", "m1"), currentMonth)
                 == MyDrVisitCacheDecision.Fetch,
             "Przejście z niewykonanego stanu korzysta z cache kwoty.");
+        require(MyDrVisitCachePolicy.Decide(Visit(oldDate, "Archiwalna", "m2"), oldDate, Cached(oldDate, "Zamknięta", "m1"), currentMonth)
+                == MyDrVisitCacheDecision.ReusePerformedTransition,
+            "Przejście ZAMKNIĘTA→ARCHIWALNA w zamkniętym miesiącu kosztuje zapytanie o usługi.");
+
+        // Wyjście ze stanów przed rozliczeniem (korekty usług i cen) w poprzednim
+        // miesiącu: zawsze ponowne pobranie, inaczej archiwum zamroziłoby złą kwotę.
+        var previousMonthDate = new DateOnly(2026, 11, 28);
+        require(MyDrVisitCachePolicy.Decide(Visit(previousMonthDate, "Zakończona", "m2"), previousMonthDate, Cached(previousMonthDate, "DO ROZLICZENIA", "m1"), currentMonth)
+                == MyDrVisitCacheDecision.Fetch &&
+                MyDrVisitCachePolicy.TryReuse(Visit(previousMonthDate, "Zakończona", "m2"), previousMonthDate, Cached(previousMonthDate, "Do rozliczenia", "m1"), currentMonth) is null,
+            "Przejście DO ROZLICZENIA→ZAKOŃCZONA w poprzednim miesiącu użyło kwoty sprzed korekty.");
+        require(MyDrVisitCachePolicy.Decide(Visit(oldDate, "Zamknięta", "m2"), oldDate, Cached(oldDate, "Oczekuje na płatność", "m1"), currentMonth)
+                == MyDrVisitCacheDecision.Fetch &&
+                MyDrVisitCachePolicy.Decide(Visit(oldDate, "Archiwalna", "m2"), oldDate, Cached(oldDate, "DO ROZLICZENIA", "m1"), currentMonth)
+                == MyDrVisitCacheDecision.Fetch,
+            "Wyjście ze stanu przed rozliczeniem w zamkniętym miesiącu nie pobiera usług ponownie.");
+        require(MyDrVisitCachePolicy.Decide(Visit(oldDate, "Zakończona", "m2"), oldDate, Cached(oldDate, "Zamknięta", "m1"), currentMonth)
+                == MyDrVisitCacheDecision.Fetch &&
+                MyDrVisitCachePolicy.Decide(Visit(oldDate, "Do rozliczenia", "m2"), oldDate, Cached(oldDate, "Zakończona", "m1"), currentMonth)
+                == MyDrVisitCacheDecision.Fetch,
+            "Cofnięcie rozliczonej wizyty do wcześniejszego stanu nie pobiera usług ponownie.");
+        require(MyDrVisitStateClassifier.IsSettled("Zakończona") && MyDrVisitStateClassifier.IsSettled("ZAMKNIĘTA") &&
+                !MyDrVisitStateClassifier.IsSettled("Do rozliczenia") && !MyDrVisitStateClassifier.IsSettled("Archiwalna") &&
+                MyDrVisitStateClassifier.IsClosedOrArchived("Archiwalna") && !MyDrVisitStateClassifier.IsClosedOrArchived("Zakończona"),
+            "Rozpoznawanie stanów rozliczonych MyDR nie działa.");
         require(MyDrVisitStateClassifier.IsArchived(" archiwalna ") && !MyDrVisitStateClassifier.IsArchived("Zakończona") &&
                 !MyDrVisitStateClassifier.IsArchived(null),
             "Rozpoznawanie stanu Archiwalna nie działa.");
@@ -146,12 +172,14 @@ internal static class MyDrBudgetSmokeTests
     private static void TestHistoryPlanner(Action<bool, string> require)
     {
         var today = new DateOnly(2026, 12, 4);
+        var computedAt = DateTimeOffset.Parse("2026-12-01T00:05:00Z", System.Globalization.CultureInfo.InvariantCulture);
         MyDrMonthSummary Summary(int year, int month, bool breakdown = true) => new()
         {
             Year = year,
             Month = month,
             VisitCount = 500,
-            DoctorBreakdownAvailable = breakdown
+            DoctorBreakdownAvailable = breakdown,
+            UpdatedAtUtc = computedAt
         };
         var complete = new Dictionary<string, MyDrMonthSummary>(StringComparer.Ordinal);
         for (var offset = 0; offset <= 5; offset++)
@@ -180,6 +208,21 @@ internal static class MyDrBudgetSmokeTests
         require(currentMissing.Count == 1 && currentMissing[0].ListTo == today && currentMissing[0].Contains(today) &&
                 !currentMissing[0].Contains(today.AddDays(1)),
             "Zakres historii MyDR z bieżącym miesiącem sięga poza dzisiejszą datę.");
+        // Miesiąc policzony ostatni raz przed swoim końcem (aplikacja nie działała
+        // w całym kolejnym miesiącu) jest niepełny i wraca jako brakujący.
+        // Bieżący miesiąc przelicza okno dzienne, więc go to nie dotyczy.
+        var stale = complete.ToDictionary(pair => pair.Key, pair => pair.Value.Snapshot(), StringComparer.Ordinal);
+        stale["2026-10"].UpdatedAtUtc = DateTimeOffset.Parse("2026-10-27T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        stale["2026-12"].UpdatedAtUtc = DateTimeOffset.Parse("2026-12-03T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        stale["2026-09"] = Summary(2026, 9);
+        // 30.09 22:30 UTC to już 1.10 w Warszawie — wrzesień jest kompletny.
+        stale["2026-09"].UpdatedAtUtc = DateTimeOffset.Parse("2026-09-30T22:30:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        stale["2026-08"] = Summary(2026, 8);
+        // 31.08 21:30 UTC to jeszcze 31.08 w Warszawie — sierpień niepełny.
+        stale["2026-08"].UpdatedAtUtc = DateTimeOffset.Parse("2026-08-31T21:30:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        require(MyDrHistoryPlanner.GetMissingMonths(stale, today, 5).SequenceEqual([new DateOnly(2026, 8, 1), new DateOnly(2026, 10, 1)]),
+            "Podsumowanie miesiąca MyDR policzone przed jego końcem uznano za kompletne.");
+
         var empty = MyDrHistoryPlanner.GetMissingMonths(new Dictionary<string, MyDrMonthSummary>(), today, 5);
         require(empty.Count == 6 && empty[0] == new DateOnly(2026, 7, 1) && empty[^1] == new DateOnly(2026, 12, 1),
             "Historia MyDR nie jest ograniczona do 6 miesięcy.");
@@ -322,6 +365,59 @@ internal static class MyDrBudgetSmokeTests
         listRequests.Clear();
         _ = await legacy.GetPrivateVisitsAsync(new DateOnly(2026, 11, 1), new DateOnly(2026, 11, 30), timeout.Token);
         require(listRequests.Count == 1, "Zapamiętany rozmiar strony 100 nie jest używany przez kolejny klient MyDR.");
+    }
+
+    // Zmiana listy w trakcie stronicowania (404 na dalszej stronie, brakująca
+    // wizyta) nie może na stałe przełączać klienta na stronę 100; sprzeczny
+    // z count last_page nadal przełącza.
+    private static async Task TestListingRaceKeepsPageSizeAsync(Action<bool, string> require)
+    {
+        const string visitA = """{"id":51,"doctor":1,"date":"2026-11-02","state":"Zakończona","visit_kind":"Prywatna","latest_modification":"a"}""";
+        const string visitB = """{"id":52,"doctor":1,"date":"2026-11-03","state":"Zakończona","visit_kind":"Prywatna","latest_modification":"b"}""";
+        async Task<(int Visits, List<string> Queries, int PageSize)> RunScenario(Func<int, string, HttpResponseMessage> respond)
+        {
+            var queries = new List<string>();
+            using var handler = new DelegateHandler((message, _) =>
+            {
+                var path = message.RequestUri?.AbsolutePath ?? string.Empty;
+                if (path.EndsWith("/o/token/", StringComparison.Ordinal))
+                    return Task.FromResult(Json("""{"expires_in":36000,"access_token":"access","token_type":"Bearer","scope":"external_api","requires_2fa":false}"""));
+                var query = message.RequestUri?.Query ?? string.Empty;
+                queries.Add(query);
+                return Task.FromResult(respond(queries.Count, query));
+            });
+            var credentials = new MyDrCredentials { ClientId = "client", ClientSecret = "secret", RefreshToken = "refresh" };
+            using var client = new MyDrApiClient(credentials, handler, minimumRequestInterval: TimeSpan.Zero) { ListingRetryDelay = TimeSpan.Zero };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var visits = await client.GetPrivateVisitsAsync(new DateOnly(2026, 11, 1), new DateOnly(2026, 11, 30), timeout.Token, maximumListingAttempts: 2);
+            return (visits.Count, queries, client.ListingPageSize);
+        }
+
+        // 1) Lista skróciła się między stronami: strona 2 zwraca 404.
+        var shrink = await RunScenario((call, _) => call switch
+        {
+            1 => Json($$"""{"current_page":1,"last_page":2,"count":3,"next":"x","results":[{{visitA}},{{visitB}}]}"""),
+            2 => new HttpResponseMessage(HttpStatusCode.NotFound),
+            _ => Json($$"""{"current_page":1,"last_page":1,"count":2,"next":null,"results":[{{visitA}},{{visitB}}]}""")
+        });
+        require(shrink.Visits == 2 && shrink.Queries.Count == 3 && shrink.PageSize == MyDrApiClient.PreferredPageSize &&
+                shrink.Queries.All(query => query.Contains("page_size=500", StringComparison.Ordinal)),
+            "404 na dalszej stronie listy MyDR przełączył klienta na stronę 100 zamiast ponowić listę.");
+
+        // 2) Wizyta przesunięta w trakcie pobierania: count większy niż zebrane wizyty.
+        var shortfall = await RunScenario((call, _) => call == 1
+            ? Json($$"""{"current_page":1,"last_page":1,"count":3,"next":null,"results":[{{visitA}},{{visitB}}]}""")
+            : Json($$"""{"current_page":1,"last_page":1,"count":2,"next":null,"results":[{{visitA}},{{visitB}}]}"""));
+        require(shortfall.Visits == 2 && shortfall.Queries.Count == 2 && shortfall.PageSize == MyDrApiClient.PreferredPageSize &&
+                shortfall.Queries.All(query => query.Contains("page_size=500", StringComparison.Ordinal)),
+            "Brakująca wizyta na liście MyDR przełączyła klienta na stronę 100 zamiast ponowić listę.");
+
+        // 3) last_page sprzeczny z count i faktycznym rozmiarem strony: odrzucenie rozmiaru.
+        var mismatch = await RunScenario((_, query) => query.Contains("page_size=500", StringComparison.Ordinal)
+            ? Json($$"""{"current_page":1,"last_page":4,"count":4,"next":"x","results":[{{visitA}},{{visitB}}]}""")
+            : Json($$"""{"current_page":1,"last_page":1,"count":2,"next":null,"results":[{{visitA}},{{visitB}}]}"""));
+        require(mismatch.Visits == 2 && mismatch.Queries.Count == 2 && mismatch.PageSize == MyDrApiClient.LegacyPageSize,
+            "Numeracja stron MyDR sprzeczna z rozmiarem strony nie przełącza listy na stronę 100.");
     }
 
     private static async Task TestAccessTokenReuseAsync(Action<bool, string> require)

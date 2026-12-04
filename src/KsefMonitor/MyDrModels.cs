@@ -202,6 +202,24 @@ public static class MyDrVisitStateClassifier
     public static bool IsArchived(string? state) =>
         !string.IsNullOrWhiteSpace(state) && string.Equals(Normalize(state), "ARCHIWALNA", StringComparison.Ordinal);
 
+    // Wizyta rozliczona (ZAKOŃCZONA/ZAMKNIĘTA). DO ROZLICZENIA i OCZEKUJE NA
+    // PŁATNOŚĆ to stany przed rozliczeniem — wtedy rejestracja najczęściej
+    // poprawia usługi i ceny, więc wyjście z nich wymaga ponownego pobrania.
+    public static bool IsSettled(string? state)
+    {
+        if (string.IsNullOrWhiteSpace(state)) return false;
+        var normalized = Normalize(state);
+        return normalized is "ZAKONCZONA" or "ZAMKNIETA";
+    }
+
+    // Stan po rozliczeniu, do którego wizyta przechodzi bez zmiany usług.
+    public static bool IsClosedOrArchived(string? state)
+    {
+        if (string.IsNullOrWhiteSpace(state)) return false;
+        var normalized = Normalize(state);
+        return normalized is "ZAMKNIETA" or "ARCHIWALNA";
+    }
+
     private static string Normalize(string value)
     {
         var decomposed = value.Trim().Normalize(NormalizationForm.FormD);

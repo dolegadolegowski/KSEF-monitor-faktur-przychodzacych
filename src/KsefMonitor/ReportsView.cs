@@ -695,13 +695,13 @@ internal sealed class ReportsView : UserControl
         }
 
         var monthsText = string.Join(", ", estimate.Months.Select(MonthShort));
-        var usageLine = MyDrRequestBudget.FormatUsage(estimate.CurrentUsage);
+        var usageLine = estimate.UsageLine;
         if (!estimate.WithinManualLimit)
         {
             MessageBox.Show(
                 owner,
                 $"Brakujące miesiące: {monthsText}.\n\n" +
-                MyDrRequestBudget.ManualRefusalMessage(estimate.CurrentUsage, estimate.EstimatedRequests) + "\n\n" + usageLine,
+                estimate.RefusalMessage + "\n\n" + usageLine,
                 "Uzupełnianie historii MyDR",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
@@ -712,7 +712,8 @@ internal sealed class ReportsView : UserControl
         // miesięcy (średnia z archiwum) + strony listy + ewentualne logowanie.
         var answer = MessageBox.Show(
             owner,
-            $"Aplikacja pobierze z MyDR tylko brakujące miesiące: {monthsText}. Miesiące już zapisane w historii nie są pobierane ponownie.\n\n" +
+            $"Aplikacja pobierze z MyDR tylko brakujące lub niepełne miesiące: {monthsText}. Miesiące kompletne w historii nie są pobierane ponownie " +
+            "(niepełny to miesiąc policzony ostatni raz przed swoim końcem, np. gdy aplikacja nie działała przez cały kolejny miesiąc).\n\n" +
             $"Szacowany koszt: ok. {estimate.EstimatedRequests} zapytań — ok. 1 zapytanie na każdą wykonaną wizytę brakujących miesięcy plus strony listy wizyt.\n" +
             $"{usageLine}\n" +
             $"Bezpłatny pakiet MyDR to mniej niż {MyDrRequestBudget.MonthlyQuota} zapytań miesięcznie, a pobieranie może potrwać kilkanaście–kilkadziesiąt minut. " +

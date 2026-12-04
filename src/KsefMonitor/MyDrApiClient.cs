@@ -162,9 +162,16 @@ internal sealed class MyDrApiClient : IDisposable
         }
     }
 
+    // Tylko jednoznaczne sygnały odrzucenia rozmiaru strony: 400/404 na
+    // pierwszej stronie, strona większa niż zamówiona albo numeracja stron
+    // sprzeczna z count. Zmiana listy w trakcie stronicowania (404 na dalszej
+    // stronie, brakujące wizyty) to IsListingInconsistent — ponawiamy wtedy
+    // listę w tym samym rozmiarze, zamiast na stałe pięciokrotnie zwiększać
+    // liczbę stron (i zapytań z miesięcznego limitu).
     private static bool IsPageSizeRejection(MyDrApiException exception) =>
-        exception.IsPaginationMismatch ||
-        exception.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound;
+        !exception.IsListingInconsistent &&
+        (exception.IsPaginationMismatch ||
+         exception.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound);
 
     internal TimeSpan ListingRetryDelay { get; init; } = TimeSpan.FromSeconds(4);
 
@@ -186,7 +193,22 @@ internal sealed class MyDrApiClient : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             var relativeUri = BuildVisitsUri(fromInclusive, toInclusive, pageNumber, pageSize);
-            using var response = await SendAuthorizedGetAsync(relativeUri, cancellationToken).ConfigureAwait(false);
+            HttpResponseMessage sentResponse;
+            try
+            {
+                sentResponse = await SendAuthorizedGetAsync(relativeUri, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MyDrApiException exception) when (pageNumber > 1 && exception.StatusCode == HttpStatusCode.NotFound)
+            {
+                // Lista skróciła się w trakcie stronicowania (np. anulowana wizyta)
+                // i kolejna strona przestała istnieć. To nie odrzucenie rozmiaru.
+                throw new MyDrApiException("MyDR zmienił listę wizyt podczas pobierania stron.", HttpStatusCode.NotFound)
+                {
+                    IsTransient = true,
+                    IsListingInconsistent = true
+                };
+            }
+            using var response = sentResponse;
             var page = await DeserializeAsync<MyDrVisitPage>(
                 response,
                 "MyDR zwrócił niepoprawną listę wizyt.",
@@ -224,11 +246,26 @@ internal sealed class MyDrApiClient : IDisposable
                 completed = true;
                 break;
             }
+
+            // Strona niebędąca ostatnią pokazuje faktyczny rozmiar strony (także
+            // po cichym przycięciu przez serwer). last_page musi się z nim zgadzać
+            // — inaczej numeracja stron nie pasuje do zamówionego rozmiaru.
+            if (page.Count is { } pageCount && page.LastPage is { } reportedLastPage)
+            {
+                if (page.Results.Count == 0)
+                    throw new MyDrApiException("MyDR zwrócił pustą stronę wizyt przed ostatnią.") { IsPaginationMismatch = true };
+                var effectiveLastPage = (pageCount + page.Results.Count - 1) / page.Results.Count;
+                if (effectiveLastPage != reportedLastPage)
+                    throw new MyDrApiException("MyDR zwrócił liczbę stron niezgodną z rozmiarem strony.") { IsPaginationMismatch = true };
+            }
         }
 
         if (!completed) throw new MyDrApiException("MyDR zwrócił zbyt wiele stron z listą wizyt.");
+        // Brakujące wizyty przy zgodnej numeracji stron to zwykle zmiana listy
+        // w trakcie pobierania (np. wizyta przesunięta na wcześniejszy termin
+        // przy sortowaniu po dacie) — ponawiamy listę w tym samym rozmiarze.
         if (expectedCount is { } total && visits.Count != total)
-            throw new MyDrApiException("MyDR zwrócił niepełny zestaw wizyt dla wybranego miesiąca.") { IsPaginationMismatch = true };
+            throw new MyDrApiException("MyDR zwrócił niepełny zestaw wizyt dla wybranego miesiąca.") { IsTransient = true, IsListingInconsistent = true };
 
         return visits.Values
             .OrderBy(visit => visit.Date, StringComparer.Ordinal)

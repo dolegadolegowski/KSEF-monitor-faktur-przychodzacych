@@ -469,7 +469,8 @@ internal enum MyDrVisitCacheDecision
     ReuseUnchanged,
     // Wizyta archiwalna — MyDR nie pozwala jej już modyfikować.
     ReuseArchived,
-    // Przejście między stanami wykonanymi w zamkniętym miesiącu.
+    // Przejście z rozliczonej wizyty (ZAKOŃCZONA/ZAMKNIĘTA) do ZAMKNIĘTA lub
+    // ARCHIWALNA w miesiącu starszym niż bieżący.
     ReusePerformedTransition
 }
 
@@ -497,14 +498,16 @@ internal static class MyDrVisitCachePolicy
                 ? MyDrVisitCacheDecision.ReuseUnchanged
                 : MyDrVisitCacheDecision.Fetch;
 
-        // ZAKOŃCZONA → ZAMKNIĘTA/ARCHIWALNA itp. zmienia latest_modification,
-        // a zwykle nie usługi. W zamkniętych miesiącach takie przejście nie
-        // kosztuje zapytania; w bieżącym miesiącu (gdzie korekty przy
-        // zamykaniu wizyty są częste) pobieramy usługi ponownie.
+        // ZAKOŃCZONA/ZAMKNIĘTA → ZAMKNIĘTA/ARCHIWALNA zmienia latest_modification,
+        // a nie usługi: rozliczona wizyta jest już tylko zamykana. W zamkniętych
+        // miesiącach takie przejście nie kosztuje zapytania. Wyjście z DO
+        // ROZLICZENIA/OCZEKUJE NA PŁATNOŚĆ (moment korekt usług i cen) oraz każda
+        // zmiana w bieżącym miesiącu wymagają ponownego pobrania — inaczej
+        // błędna kwota zostałaby zamrożona w archiwum miesiąca.
         var firstOfCurrentMonth = new DateOnly(currentMonth.Year, currentMonth.Month, 1);
         return visitDate < firstOfCurrentMonth &&
-               MyDrVisitStateClassifier.IsPerformed(cached.State) &&
-               MyDrVisitStateClassifier.IsPerformed(state)
+               MyDrVisitStateClassifier.IsSettled(cached.State) &&
+               MyDrVisitStateClassifier.IsClosedOrArchived(state)
             ? MyDrVisitCacheDecision.ReusePerformedTransition
             : MyDrVisitCacheDecision.Fetch;
     }
