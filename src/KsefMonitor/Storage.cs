@@ -536,22 +536,29 @@ internal sealed class AppStore
         }
 
         RecordLoadWarning(
-            "Nie udało się odczytać historii MyDR. Plik zachowano jako kopię, a obrót zostanie pobrany ponownie z MyDR.",
+            "Nie udało się odczytać historii MyDR. Plik zachowano jako kopię. Obrót z ostatnich miesięcy zostanie " +
+            "pobrany ponownie z MyDR; starsze miesiące można uzupełnić przyciskiem „Uzupełnij historię MyDR”.",
             exception);
         return true;
     }
 
-    // Trwały błąd odczytu: uszkodzona zawartość lub błąd DPAPI (np. po resecie
-    // hasła Windows). Blokada pliku przez antywirusa lub kopię zapasową (także
-    // samej kopii .bak) oraz brak DPAPI poza Windows nie mogą odłożyć historii.
+    // Trwały błąd odczytu: uszkodzona zawartość lub odrzucenie danych/klucza
+    // przez DPAPI (np. po resecie hasła Windows). Blokada pliku przez antywirusa
+    // lub kopię zapasową (także samej kopii .bak), inne błędy DPAPI (np. usługa
+    // LSA lub profil jeszcze niegotowe tuż po zalogowaniu) oraz brak DPAPI poza
+    // Windows nie mogą odłożyć historii.
     internal static bool IsPermanentReadFailure(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
         for (Exception? current = exception; current is not null; current = current.InnerException)
-            if (IsTransientIoFailure(current) || current is PlatformNotSupportedException)
+            if (IsTransientIoFailure(current) || IsTransientDataProtectionFailure(current) ||
+                current is PlatformNotSupportedException)
                 return false;
         return true;
     }
+
+    private static bool IsTransientDataProtectionFailure(Exception exception) =>
+        exception is DataProtectionException { IsDataOrKeyError: false };
 
     public void SaveMyDrState(MyDrState state)
     {
@@ -787,10 +794,12 @@ internal sealed class AppStore
             {
                 value = ReadProtected(backup, deserialize, protectionPurpose);
             }
-            catch (Exception backupException) when (IsTransientIoFailure(backupException))
+            catch (Exception backupException) when (IsTransientIoFailure(backupException) ||
+                                                     IsTransientDataProtectionFailure(backupException))
             {
-                // Zablokowana (a nie uszkodzona) kopia: błąd pozostaje chwilowy,
-                // aby nie odłożyć plików, które za chwilę dadzą się odczytać.
+                // Zablokowana (a nie uszkodzona) kopia lub chwilowy błąd DPAPI:
+                // błąd pozostaje chwilowy, aby nie odłożyć plików, które za chwilę
+                // dadzą się odczytać.
                 throw new IOException($"Kopia zapasowa pliku {description} jest chwilowo niedostępna.", primaryException);
             }
             catch
@@ -891,6 +900,28 @@ internal sealed class AppStore
 
 internal sealed record KsefHistoryCoverage(DateOnly FromMonth, DateTimeOffset LastSuccessfulSyncUtc);
 
+// Kod błędu DPAPI odróżnia uszkodzone dane lub utracony klucz od chwilowej
+// niedostępności DPAPI. Bazowy typ zostaje, bo wywołujący łapią
+// InvalidOperationException, a komunikaty rozpoznają po słowie „DPAPI”.
+internal sealed class DataProtectionException : InvalidOperationException
+{
+    private const int ErrorInvalidData = 13;
+    private const int NteBadData = unchecked((int)0x80090005);
+    private const int NteBadKeyState = unchecked((int)0x8009000B);
+
+    public DataProtectionException(int nativeErrorCode)
+        : base($"DPAPI zwróciło błąd {nativeErrorCode}.", new System.ComponentModel.Win32Exception(nativeErrorCode))
+    {
+        NativeErrorCode = nativeErrorCode;
+    }
+
+    public int NativeErrorCode { get; }
+
+    // Tylko te kody oznaczają, że ten plik nigdy nie da się odszyfrować
+    // (uszkodzony blob, inna entropia, klucz unieważniony resetem hasła).
+    public bool IsDataOrKeyError => NativeErrorCode is ErrorInvalidData or NteBadData or NteBadKeyState;
+}
+
 internal static class WindowsDataProtection
 {
     private const int CryptProtectUiForbidden = 0x1;
@@ -920,7 +951,7 @@ internal static class WindowsDataProtection
             : CryptUnprotectData(ref inputBlob.Value, IntPtr.Zero, ref entropyBlob.Value, IntPtr.Zero, IntPtr.Zero,
                 CryptProtectUiForbidden, ref outputBlob);
 
-        if (!success) throw new InvalidOperationException($"DPAPI zwróciło błąd {Marshal.GetLastWin32Error()}.");
+        if (!success) throw new DataProtectionException(Marshal.GetLastWin32Error());
 
         try
         {

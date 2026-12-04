@@ -1113,8 +1113,23 @@ static void TestStorageReadFailureClassification()
     // w środku) oraz brak DPAPI poza Windows nie mogą jej odłożyć.
     Require(AppStore.IsPermanentReadFailure(new InvalidDataException("uszkodzony")),
         "Uszkodzona zawartość pliku nie została uznana za trwały błąd odczytu.");
-    Require(AppStore.IsPermanentReadFailure(new InvalidOperationException("DPAPI zwróciło błąd 13.")),
-        "Błąd DPAPI nie został uznany za trwały błąd odczytu.");
+    // DPAPI: tylko odrzucenie danych lub klucza jest trwałe. Inne kody (np.
+    // usługa LSA niegotowa tuż po zalogowaniu) nie mogą odłożyć historii.
+    foreach (var code in new[] { 13, unchecked((int)0x80090005), unchecked((int)0x8009000B) })
+        Require(AppStore.IsPermanentReadFailure(new DataProtectionException(code)) &&
+                AppStore.IsPermanentReadFailure(
+                    new InvalidDataException("plik i kopia", new DataProtectionException(code))),
+            $"Odrzucenie danych przez DPAPI (kod {code}) nie zostało uznane za trwały błąd odczytu.");
+    foreach (var code in new[] { 1722, 5, 2, unchecked((int)0x8009000D) })
+        Require(!AppStore.IsPermanentReadFailure(new DataProtectionException(code)) &&
+                !AppStore.IsPermanentReadFailure(
+                    new InvalidDataException("plik i kopia", new DataProtectionException(code))),
+            $"Chwilowy błąd DPAPI (kod {code}) pozwolił odłożyć historię MyDR.");
+    Require(new DataProtectionException(13) is InvalidOperationException &&
+            new DataProtectionException(13).Message.Contains("DPAPI", StringComparison.Ordinal),
+        "Błąd DPAPI zmienił typ bazowy lub treść rozpoznawaną przez komunikaty.");
+    Require(AppStore.IsPermanentReadFailure(new InvalidOperationException("niespójny cache")),
+        "Niespójna zawartość pliku nie została uznana za trwały błąd odczytu.");
     Require(AppStore.IsPermanentReadFailure(new JsonException("niepoprawny JSON")),
         "Niepoprawny JSON nie został uznany za trwały błąd odczytu.");
     Require(AppStore.IsPermanentReadFailure(
