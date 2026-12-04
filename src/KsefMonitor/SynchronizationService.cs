@@ -254,6 +254,9 @@ internal sealed class SynchronizationService : IDisposable
 
     public void UpdateConfiguration()
     {
+        // Po Dispose (np. aktualizacja z okna ustawień) token konfiguracji jest
+        // już zwolniony — jego Cancel() rzuciłby wyjątek przy zamykaniu.
+        if (IsDisposed) return;
         var newSettings = _store.LoadSettings(out var settingsUnreadable);
         var newToken = _store.LoadToken(out var tokenUnreadable);
         CancellationTokenSource? obsoleteConfiguration = null;
@@ -263,6 +266,9 @@ internal sealed class SynchronizationService : IDisposable
         Task persistence = Task.CompletedTask;
         lock (_configurationGate)
         {
+            // Dispose ustawia flagę przed wejściem do tej blokady, więc tu
+            // wykrywamy też zamykanie rozpoczęte w trakcie odczytu plików.
+            if (IsDisposed) return;
             // Chwilowo nieczytelny plik nie oznacza usunięcia konfiguracji.
             // Zachowujemy wtedy ostatnio poprawnie odczytaną wartość.
             if (settingsUnreadable) newSettings = _settings;

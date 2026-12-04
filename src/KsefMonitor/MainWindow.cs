@@ -72,6 +72,16 @@ internal sealed class MainWindow : Window
     private bool _reallyClose;
     private bool _minimizeHintShown;
     private string? _notificationTarget;
+    // Jeden handler kliknięcia obsługuje wszystkie dymki traya. Bez rodzaju
+    // dymka kliknięcie np. w aktualizację otwierałoby dawną fakturę.
+    private BalloonKind _balloonKind;
+
+    private enum BalloonKind
+    {
+        None,
+        Invoice,
+        Update
+    }
 
     public MainWindow(
         AppStore store,
@@ -487,13 +497,41 @@ internal sealed class MainWindow : Window
             ContextMenuStrip = _trayMenu
         };
         icon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
-        icon.BalloonTipClicked += (_, _) => Dispatcher.Invoke(() =>
-        {
-            ShowFromTray();
-            if (_notificationTarget is not null && _synchronization.TryGetInvoice(_notificationTarget, out var target) && target is not null)
-                OpenInvoice(target);
-        });
+        icon.BalloonTipClicked += (_, _) => Dispatcher.Invoke(OnBalloonClicked);
         return icon;
+    }
+
+    private void OnBalloonClicked()
+    {
+        if (_reallyClose) return;
+        var kind = _balloonKind;
+        var targetNumber = _notificationTarget;
+        _balloonKind = BalloonKind.None;
+        _notificationTarget = null;
+        ShowFromTray();
+        switch (kind)
+        {
+            case BalloonKind.Invoice:
+                if (targetNumber is not null && _synchronization.TryGetInvoice(targetNumber, out var target) && target is not null)
+                    OpenInvoice(target);
+                break;
+            case BalloonKind.Update:
+                // Instalacji nie startujemy sami — pokazujemy przycisk
+                // „Aktualizuj”, a decyzja zostaje przy użytkowniku.
+                ApplyUpdateUi(_updates.GetSnapshot());
+                if (_updateButton.Visibility == Visibility.Visible) _updateButton.Focus();
+                break;
+        }
+    }
+
+    // Każdy dymek ustawia własny rodzaj przed pokazaniem. Nie zerujemy go
+    // w BalloonTipClosed: system może zgłosić zamknięcie starego dymka już po
+    // pokazaniu nowego i skasowałby rodzaj właśnie wyświetlonego.
+    private void ShowBalloon(BalloonKind kind, string? invoiceTarget, int timeout, string title, string text)
+    {
+        _balloonKind = kind;
+        _notificationTarget = kind == BalloonKind.Invoice ? invoiceTarget : null;
+        _notifyIcon.ShowBalloonTip(timeout, title, text, Forms.ToolTipIcon.Info);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -510,8 +548,10 @@ internal sealed class MainWindow : Window
         {
             // Zapisany token istnieje, ale nie dał się teraz odczytać (np. plik
             // chwilowo zablokowany tuż po aktualizacji). Nie każemy wpisywać
-            // danych od nowa — ponawiamy odczyt w tle.
-            if (_synchronization.ConfigurationUnreadable || (_store.HasStoredToken() && System.IO.File.Exists(AppPaths.SettingsFile)))
+            // danych od nowa — ponawiamy odczyt w tle. Czytelne, ale niepełne
+            // ustawienia (np. stary token testowy) ponowny odczyt nie naprawi,
+            // więc wtedy od razu otwieramy ustawienia.
+            if (_synchronization.ConfigurationUnreadable)
             {
                 ShowStatus(new AppStatusMessage(
                     "Nie udało się jeszcze odczytać zapisanych ustawień KSeF. Dane nie zostały usunięte — ponawiam odczyt…",
@@ -529,6 +569,7 @@ internal sealed class MainWindow : Window
     private void RetryConfigurationLoad()
     {
         _configurationReloadTimer.Stop();
+        if (_reallyClose) return;
         _configurationReloadAttempts++;
         _synchronization.UpdateConfiguration();
         if (_synchronization.IsConfigured)
@@ -536,6 +577,16 @@ internal sealed class MainWindow : Window
             ShowStatus(new AppStatusMessage("Odczytano zapisane ustawienia KSeF."));
             _store.Log.Info("Ustawienia", $"Odczytano ustawienia KSeF w próbie {_configurationReloadAttempts}.");
             RefreshRows();
+            return;
+        }
+
+        // Pliki dały się odczytać, ale konfiguracja jest niepełna — kolejne
+        // próby nic nie zmienią, użytkownik musi uzupełnić dane.
+        if (!_synchronization.ConfigurationUnreadable)
+        {
+            _store.Log.Info("Ustawienia", "Zapisane ustawienia KSeF są czytelne, ale niepełne. Otwieram ustawienia.");
+            ShowStatus(new AppStatusMessage("Zapisane ustawienia KSeF są niepełne. Uzupełnij je w ustawieniach."));
+            Dispatcher.BeginInvoke(OpenSettings, DispatcherPriority.ApplicationIdle);
             return;
         }
 
@@ -561,9 +612,8 @@ internal sealed class MainWindow : Window
             var version = release.Version.ToString();
             if (IsVisible || string.Equals(_announcedUpdateVersion, version, StringComparison.Ordinal)) return;
             _announcedUpdateVersion = version;
-            _notifyIcon.ShowBalloonTip(8000, "Dostępna aktualizacja KSeF Monitor",
-                $"Wersja v{version} jest gotowa. Otwórz aplikację i kliknij „Aktualizuj”. Ustawienia i dane dostępowe zostaną zachowane.",
-                Forms.ToolTipIcon.Info);
+            ShowBalloon(BalloonKind.Update, null, 8000, "Dostępna aktualizacja KSeF Monitor",
+                $"Wersja v{version} jest gotowa. Otwórz aplikację i kliknij „Aktualizuj”. Ustawienia i dane dostępowe zostaną zachowane.");
         }
         catch (Exception exception)
         {
@@ -665,6 +715,7 @@ internal sealed class MainWindow : Window
 
     private void OpenSettings()
     {
+        if (_reallyClose || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         ShowFromTray();
         // Menu traya nie jest blokowane przez okno modalne WPF — drugie okno
         // ustawień mogłoby nadpisać zmiany pierwszego.
@@ -685,6 +736,9 @@ internal sealed class MainWindow : Window
         {
             _settingsWindow = null;
         }
+        // Aktualizacja uruchomiona z ustawień zamyka aplikację, zanim ShowDialog
+        // wróci. Usługa synchronizacji jest już wtedy zwolniona — nic tu nie robimy.
+        if (_reallyClose || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         if (window.ConfigurationChanged)
         {
             _configurationReloadTimer.Stop();
@@ -1338,17 +1392,17 @@ internal sealed class MainWindow : Window
                 current is { NotifiedAtUtc: null })
                 notNotified.Add(current);
         if (notNotified.Count == 0) return;
-        _notificationTarget = notNotified[0].KsefNumber;
+        var target = notNotified[0].KsefNumber;
 
         if (notNotified.Count == 1)
         {
             var invoice = notNotified[0];
             var seller = string.IsNullOrWhiteSpace(invoice.SellerName) ? invoice.SellerNip : invoice.SellerName;
-            _notifyIcon.ShowBalloonTip(8000, "Nowa faktura w KSeF", $"{seller} — {invoice.GrossAmount:N2} {invoice.Currency}", Forms.ToolTipIcon.Info);
+            ShowBalloon(BalloonKind.Invoice, target, 8000, "Nowa faktura w KSeF", $"{seller} — {invoice.GrossAmount:N2} {invoice.Currency}");
         }
         else
         {
-            _notifyIcon.ShowBalloonTip(8000, "Nowe faktury w KSeF", $"Odebrano {notNotified.Count} nowych faktur.", Forms.ToolTipIcon.Info);
+            ShowBalloon(BalloonKind.Invoice, target, 8000, "Nowe faktury w KSeF", $"Odebrano {notNotified.Count} nowych faktur.");
         }
         _synchronization.MarkNotified(notNotified.Select(x => x.KsefNumber));
     });
@@ -1361,7 +1415,7 @@ internal sealed class MainWindow : Window
         if (!_minimizeHintShown)
         {
             _minimizeHintShown = true;
-            _notifyIcon.ShowBalloonTip(2500, "KSeF Monitor", "Aplikacja nadal działa i sprawdza faktury co 15 minut.", Forms.ToolTipIcon.Info);
+            ShowBalloon(BalloonKind.None, null, 2500, "KSeF Monitor", "Aplikacja nadal działa i sprawdza faktury co 15 minut.");
         }
     }
 
@@ -1375,7 +1429,7 @@ internal sealed class MainWindow : Window
         if (!_minimizeHintShown)
         {
             _minimizeHintShown = true;
-            _notifyIcon.ShowBalloonTip(4000, "KSeF Monitor", "Okno zostało schowane. Otworzysz je ikoną KSeF obok zegara; opcja Wyjdź kończy działanie.", Forms.ToolTipIcon.Info);
+            ShowBalloon(BalloonKind.None, null, 4000, "KSeF Monitor", "Okno zostało schowane. Otworzysz je ikoną KSeF obok zegara; opcja Wyjdź kończy działanie.");
         }
     }
 
