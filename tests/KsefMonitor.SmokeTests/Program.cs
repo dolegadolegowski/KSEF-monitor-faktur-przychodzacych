@@ -14,6 +14,35 @@ using System.Threading;
 using System.Threading.Tasks;
 using KsefMonitor;
 
+// Kontrole wydania (opublikowany EXE, publiczny kanał GitHub) uruchamiają
+// tylko swój zakres. Pełny zestaw testów przechodzi wcześniej w osobnym kroku,
+// a jego ponowne wykonanie po publikacji mogłoby oznaczyć wydanie jako
+// nieudane z powodu niezwiązanego, chwilowego błędu (np. testu tempa żądań).
+var releaseCheckRan = false;
+if (args.Contains("--live-github", StringComparer.Ordinal))
+{
+    var expectedTagIndex = Array.IndexOf(args, "--expected-tag");
+    Require(expectedTagIndex >= 0 && expectedTagIndex + 1 < args.Length,
+        "Opcja --live-github wymaga --expected-tag vMAJOR.MINOR.PATCH.");
+    await UpdaterSmokeTests.RunLiveGitHubCheckAsync(args[expectedTagIndex + 1], Require);
+    releaseCheckRan = true;
+}
+var publishedExeIndex = Array.IndexOf(args, "--published-exe");
+var expectedVersionIndex = Array.IndexOf(args, "--expected-version");
+if (publishedExeIndex >= 0 || expectedVersionIndex >= 0)
+{
+    Require(publishedExeIndex >= 0 && publishedExeIndex + 1 < args.Length &&
+            expectedVersionIndex >= 0 && expectedVersionIndex + 1 < args.Length,
+        "Opcje kontroli EXE wymagają --published-exe PATH i --expected-version VERSION.");
+    UpdaterSmokeTests.CheckPublishedExecutable(args[publishedExeIndex + 1], args[expectedVersionIndex + 1], Require);
+    releaseCheckRan = true;
+}
+if (releaseCheckRan)
+{
+    Console.WriteLine("KSeFMonitor release checks: OK");
+    return 0;
+}
+
 const string sampleInvoice = """
 <?xml version="1.0" encoding="utf-8"?>
 <Faktura xmlns="http://crd.gov.pl/wzor/2025/06/25/13775/">
@@ -71,22 +100,8 @@ await TestKsefProtocolAsync();
 await TestMyDrProtocolAsync();
 await TestMyDrRetryAndPacingAsync();
 await UpdaterSmokeTests.RunAsync(Require);
-if (args.Contains("--live-github", StringComparer.Ordinal))
-{
-    var expectedTagIndex = Array.IndexOf(args, "--expected-tag");
-    Require(expectedTagIndex >= 0 && expectedTagIndex + 1 < args.Length,
-        "Opcja --live-github wymaga --expected-tag vMAJOR.MINOR.PATCH.");
-    await UpdaterSmokeTests.RunLiveGitHubCheckAsync(args[expectedTagIndex + 1], Require);
-}
-var publishedExeIndex = Array.IndexOf(args, "--published-exe");
-var expectedVersionIndex = Array.IndexOf(args, "--expected-version");
-if (publishedExeIndex >= 0 || expectedVersionIndex >= 0)
-{
-    Require(publishedExeIndex >= 0 && publishedExeIndex + 1 < args.Length &&
-            expectedVersionIndex >= 0 && expectedVersionIndex + 1 < args.Length,
-        "Opcje kontroli EXE wymagają --published-exe PATH i --expected-version VERSION.");
-    UpdaterSmokeTests.CheckPublishedExecutable(args[publishedExeIndex + 1], args[expectedVersionIndex + 1], Require);
-}
+CompatibilitySmokeTests.Run(Require);
+await CompatibilitySmokeTests.RunAsync(Require);
 
 Console.WriteLine("KSeFMonitor smoke tests: OK");
 return 0;
@@ -1607,6 +1622,21 @@ static async Task TestKsefProtocolAsync()
             metadataRanges[1].From == firstWindowEnd && metadataRanges[1].To is null,
         "Okna metadanych nie są przylegające lub ostatnie okno ma zbędną datę końcową.");
     Require(longRangeResult.Invoices.Count == 1, "Deduplikacja faktur na granicach okien nie działa.");
+
+    // Otwarte okno zapisane przed tygodniami (aplikacja długo wyłączona) musi
+    // zostać zamknięte na limicie dwóch miesięcy, inaczej KSeF odrzuci zakres.
+    metadataRanges.Clear();
+    var staleFrom = DateTimeOffset.UtcNow.AddMonths(-3);
+    var staleCheckpoint = new MetadataQueryCheckpoint
+    {
+        From = staleFrom, WindowFrom = staleFrom, RangeFrom = staleFrom, WindowTo = null, PageOffset = 1
+    };
+    var staleResult = await client.QueryReceivedInvoicesAsync(staleFrom, timeout.Token, staleCheckpoint, _ => Task.CompletedTask);
+    Require(metadataRanges.Count == 2 &&
+            metadataRanges[0].From == staleFrom && metadataRanges[0].To == staleFrom.AddMonths(2) &&
+            metadataRanges[1].From == staleFrom.AddMonths(2) && metadataRanges[1].To is null &&
+            staleResult.Invoices.Count == 1,
+        "Przeterminowany otwarty punkt wznowienia KSeF nie został podzielony na dozwolone okna.");
 
     var fullAuthRequestsBeforeRefreshFailure = CountFullKsefAuthenticationRequests(requestCounts);
     var refreshRequestsBefore = CountRequests(requestCounts, "/auth/token/refresh");
