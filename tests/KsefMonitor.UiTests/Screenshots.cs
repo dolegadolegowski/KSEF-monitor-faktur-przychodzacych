@@ -196,6 +196,29 @@ internal static class Screenshots
             RefreshToken = "demo-refresh"
         });
         store.SaveMyDrState(myDrState);
+
+        // Koszty własne spoza KSeF: stały ZUS, zmienny PIT-5 za poprzednie
+        // miesiące i jednorazowa księgowość w miesiącu pokazanym na zrzucie.
+        var manualCosts = new List<ManualCost>
+        {
+            new()
+            {
+                Id = Guid.NewGuid(), Name = "ZUS właściciela", Kind = ManualCostKind.Social, Amount = 1815.40m,
+                StartMonth = currentMonth.AddMonths(-SynchronizationService.VisibleHistoryMonthsBack), Recurring = true
+            },
+            new()
+            {
+                Id = Guid.NewGuid(), Name = "Księgowość roczna", Kind = ManualCostKind.Other, Amount = 2400m,
+                StartMonth = currentMonth.AddMonths(-1)
+            }
+        };
+        for (var back = 1; back <= SynchronizationService.VisibleHistoryMonthsBack; back++)
+            manualCosts.Add(new ManualCost
+            {
+                Id = Guid.NewGuid(), Name = "Podatek PIT-5", Kind = ManualCostKind.Taxes,
+                Amount = 2100m + 260m * (back % 4), StartMonth = currentMonth.AddMonths(-back)
+            });
+        store.SaveManualCosts(manualCosts);
     }
 
     private static string PracticeName(string doctor) => doctor switch

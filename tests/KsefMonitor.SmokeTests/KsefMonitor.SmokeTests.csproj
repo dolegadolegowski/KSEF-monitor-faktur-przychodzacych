@@ -24,6 +24,7 @@
     <Compile Include="..\..\src\KsefMonitor\AppUpdateService.cs" Link="AppUpdateService.cs" />
     <Compile Include="..\..\src\KsefMonitor\Storage.cs" Link="Storage.cs" />
     <Compile Include="..\..\src\KsefMonitor\BusinessReport.cs" Link="BusinessReport.cs" />
+    <Compile Include="..\..\src\KsefMonitor\ManualCosts.cs" Link="ManualCosts.cs" />
     <Compile Include="..\..\src\KsefMonitor\UpdateInstaller.cs" Link="UpdateInstaller.cs" />
     <Compile Include="..\..\src\KsefMonitor\SynchronizationService.cs" Link="SynchronizationService.cs" />
   </ItemGroup>

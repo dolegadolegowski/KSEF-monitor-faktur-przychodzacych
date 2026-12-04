@@ -83,6 +83,8 @@ TestNewBadgeExpiresNextDay();
 TestBusinessReport();
 TestSellerClassifier();
 TestBusinessReportDataGaps();
+TestManualCosts();
+TestBusinessReportManualCosts();
 TestSellerKeywordBoundaries();
 TestMyDrMonthArchive();
 TestStateContextIsolation();
@@ -552,6 +554,160 @@ static void TestBusinessReport()
     var csv = BusinessReportCalculator.ToCsv(report);
     Require(csv.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length == 4 && csv.Contains("2026-11;20000,00;7900,00", StringComparison.Ordinal),
         "Eksport CSV raportu ma niepoprawny format.");
+}
+
+static void TestManualCosts()
+{
+    var september = new DateOnly(2026, 9, 1);
+    var zus = new ManualCost { Id = Guid.NewGuid(), Name = "ZUS", Kind = ManualCostKind.Social, Amount = 1800m, StartMonth = september, Recurring = true };
+    var pit = new ManualCost { Id = Guid.NewGuid(), Name = "Podatek PIT-5", Kind = ManualCostKind.Taxes, Amount = 2500.50m, StartMonth = september, Recurring = true, EndMonth = new DateOnly(2026, 10, 1) };
+    var books = new ManualCost { Id = Guid.NewGuid(), Name = "Księgowość roczna", Kind = ManualCostKind.Other, Amount = 1200m, StartMonth = new DateOnly(2026, 10, 1) };
+    var costs = new List<ManualCost> { zus, pit, books };
+
+    // Rozwinięcie kosztów powtarzanych i jednorazowych na miesiące.
+    Require(ManualCosts.ForMonth(costs, new DateOnly(2026, 8, 1)).Count == 0, "Koszt powtarzany liczony przed miesiącem początkowym.");
+    Require(ManualCosts.ForMonth(costs, new DateOnly(2026, 9, 15)).Select(c => c.Name).SequenceEqual(["ZUS", "Podatek PIT-5"]),
+        "Koszty miesiąca nie obejmują kosztów powtarzanych albo mają złą kolejność.");
+    Require(ManualCosts.ForMonth(costs, new DateOnly(2026, 10, 1)).Count == 3, "Koszt jednorazowy nie trafia do swojego miesiąca.");
+    Require(ManualCosts.ForMonth(costs, new DateOnly(2026, 11, 1)).Select(c => c.Name).SequenceEqual(["ZUS"]),
+        "Koszt powtarzany liczony po miesiącu końcowym albo jednorazowy w kolejnym miesiącu.");
+    Require(ManualCosts.ForMonth(costs, new DateOnly(2030, 1, 1)).Count == 1, "Koszt bezterminowy nie obejmuje kolejnych lat.");
+    var totals = ManualCosts.TotalsByKind(costs, new DateOnly(2026, 10, 1));
+    Require(totals.Count == ManualCostKind.All.Count && totals[ManualCostKind.Social] == 1800m && totals[ManualCostKind.Taxes] == 2500.50m &&
+            totals[ManualCostKind.Other] == 1200m && totals[ManualCostKind.Salaries] == 0m,
+        "Źle zsumowano koszty własne według rodzaju.");
+
+    // Kwoty w zapisie polskim i niezależnym od kultury.
+    foreach (var (text, expected) in new[]
+             {
+                 ("1 800,50", 1800.50m), ("1800.50", 1800.50m), ("1 800,50 zł", 1800.50m), ("1.800,50", 1800.50m),
+                 ("1,800.50", 1800.50m), ("1800", 1800m), ("0,5", 0.5m), ("1.800.000", 1800000m), (" 99,9 PLN ", 99.9m)
+             })
+        Require(ManualCosts.TryParseAmount(text, out var amount, out _) && amount == expected, $"Nie odczytano kwoty „{text}”.");
+    foreach (var text in new[] { "", "  ", "0", "0,00", "-5", "12,345", "abc", "1,2,3", "1e5", "100000001" })
+        Require(!ManualCosts.TryParseAmount(text, out _, out var error) && error.Length > 0, $"Zaakceptowano niepoprawną kwotę „{text}”.");
+
+    // Walidacja i kończenie kosztów powtarzanych.
+    Require(ManualCosts.Validate(zus) is null && ManualCosts.Validate(books) is null, "Poprawny koszt własny odrzucony przez walidację.");
+    var unnamed = zus.Clone();
+    unnamed.Name = " ";
+    Require(ManualCosts.Validate(unnamed)?.Field == ManualCostField.Name, "Koszt bez nazwy przeszedł walidację.");
+    var reversed = pit.Clone();
+    reversed.EndMonth = new DateOnly(2026, 8, 1);
+    Require(ManualCosts.Validate(reversed)?.Field == ManualCostField.EndMonth, "Miesiąc końcowy przed początkowym przeszedł walidację.");
+    var badKind = zus.Clone();
+    badKind.Kind = "Coś";
+    Require(ManualCosts.Validate(badKind)?.Field == ManualCostField.Kind, "Nieznany rodzaj kosztu przeszedł walidację.");
+    var ended = ManualCosts.EndBefore(zus, new DateOnly(2026, 12, 1));
+    Require(ended is { EndMonth: var end } && end == new DateOnly(2026, 11, 1) && zus.EndMonth is null && ended.Id == zus.Id,
+        "„Zakończ od tego miesiąca” nie ustawia końca na poprzedni miesiąc albo zmienia oryginał.");
+    Require(ManualCosts.EndBefore(zus, september) is null && ManualCosts.EndBefore(books, new DateOnly(2026, 11, 1)) is null,
+        "Zakończenie kosztu od pierwszego miesiąca nie usuwa wpisu.");
+    Require(ManualCosts.EndBefore(pit, new DateOnly(2026, 12, 1))?.EndMonth == new DateOnly(2026, 10, 1),
+        "Zakończenie po miesiącu końcowym przedłuża koszt.");
+    Require(ManualCosts.DescribeSchedule(pit) == "co miesiąc od września 2026 do października 2026" &&
+            ManualCosts.DescribeSchedule(zus) == "co miesiąc od września 2026 (bezterminowo)" &&
+            ManualCosts.DescribeSchedule(books) == "jednorazowo, październik 2026",
+        "Opis okresu kosztu własnego jest niepoprawny: " + ManualCosts.DescribeSchedule(pit));
+
+    // Zapis i odczyt pliku: zachowanie danych, odrzucanie niepoprawnych wpisów.
+    var json = System.Text.Encoding.UTF8.GetString(ManualCosts.Serialize(costs));
+    var loaded = ManualCosts.Deserialize(json);
+    Require(loaded.Skipped == 0 && loaded.Costs.Count == 3 &&
+            loaded.Costs.Zip(costs).All(pair => pair.First.Id == pair.Second.Id && pair.First.Name == pair.Second.Name &&
+                pair.First.Kind == pair.Second.Kind && pair.First.Amount == pair.Second.Amount &&
+                pair.First.StartMonth == pair.Second.StartMonth && pair.First.Recurring == pair.Second.Recurring &&
+                pair.First.EndMonth == pair.Second.EndMonth),
+        "Koszty własne zmieniają się po zapisie i odczycie.");
+    var duplicateId = Guid.NewGuid();
+    var messy = ManualCosts.Deserialize($$"""
+        {"version":1,"costs":[
+          {"Id":"{{duplicateId}}","Name":" ZUS ","Kind":"ZUS i składki","Amount":1800,"StartMonth":"2026-09-15","Recurring":false,"EndMonth":"2026-12-01"},
+          {"Id":"{{duplicateId}}","Name":"Nowy rodzaj","Kind":"Rodzaj z nowszej wersji","Amount":10.005,"StartMonth":"2026-09-01","Recurring":true},
+          {"Id":"{{Guid.NewGuid()}}","Name":"Zero","Kind":"Podatki","Amount":0,"StartMonth":"2026-09-01"},
+          {"Id":"{{Guid.NewGuid()}}","Name":"Odwrócony","Kind":"Podatki","Amount":5,"StartMonth":"2026-09-01","Recurring":true,"EndMonth":"2026-08-01"},
+          null
+        ]}
+        """);
+    Require(messy.Skipped == 3 && messy.Costs.Count == 2 && messy.Costs[0].Name == "ZUS" &&
+            messy.Costs[0].StartMonth == september && messy.Costs[0].EndMonth is null &&
+            messy.Costs[1].Id != duplicateId && messy.Costs[1].Kind == "Rodzaj z nowszej wersji" && messy.Costs[1].Amount == 10.01m,
+        "Odczyt pliku kosztów własnych nie normalizuje albo nie odrzuca niepoprawnych wpisów.");
+    Require(ManualCosts.TotalsByKind(messy.Costs, september)[ManualCostKind.Other] == 10.01m,
+        "Nieznany rodzaj kosztu nie jest liczony jako „Inne koszty własne”.");
+    Require(ManualCosts.Deserialize("{}").Costs.Count == 0 && ManualCosts.Deserialize("{\"Costs\":null}").Costs.Count == 0,
+        "Pusty plik kosztów własnych nie daje pustej listy.");
+    foreach (var broken in new[] { "null", "{\"Costs\":[{\"Amount\":\"dużo\"}]}", "{\"Costs\":[", "nie json" })
+    {
+        var failed = false;
+        try
+        {
+            ManualCosts.Deserialize(broken);
+        }
+        catch (Exception exception) when (exception is System.Text.Json.JsonException or InvalidDataException)
+        {
+            failed = AppStore.IsPermanentReadFailure(exception);
+        }
+        Require(failed, $"Uszkodzony plik kosztów własnych („{broken}”) nie jest trwałym błędem odczytu.");
+    }
+}
+
+static void TestBusinessReportManualCosts()
+{
+    var invoices = new List<StoredInvoice>
+    {
+        ReportInvoice("M1", "Jan Kowalski", "5265877635", new DateOnly(2026, 10, 5), 4000m),
+        ReportInvoice("M2", "Tauron Sprzedaż sp. z o.o.", "6783121174", new DateOnly(2026, 10, 10), 500m),
+        ReportInvoice("M3", "Jan Kowalski", "5265877635", new DateOnly(2026, 11, 5), 4000m)
+    };
+    var months = new Dictionary<(int, int), MyDrMonthSummary>
+    {
+        [(2026, 9)] = ReportMyDrMonth(2026, 9, 9000m, (10, "Jan Kowalski", 9000m, 30)),
+        [(2026, 10)] = ReportMyDrMonth(2026, 10, 10000m, (10, "Jan Kowalski", 10000m, 40)),
+        [(2026, 11)] = ReportMyDrMonth(2026, 11, 12000m, (10, "Jan Kowalski", 12000m, 50))
+    };
+    MyDrMonthSummary? Lookup(int y, int m) => months.TryGetValue((y, m), out var v) ? v : null;
+    var manual = new List<ManualCost>
+    {
+        new() { Id = Guid.NewGuid(), Name = "ZUS", Kind = ManualCostKind.Social, Amount = 1800m, StartMonth = new DateOnly(2026, 9, 1), Recurring = true },
+        new() { Id = Guid.NewGuid(), Name = "PIT-5", Kind = ManualCostKind.Taxes, Amount = 700m, StartMonth = new DateOnly(2026, 11, 1) }
+    };
+    var knownDoctors = new[] { new MyDrDoctorTurnover { PersonnelId = 10, DisplayName = "Jan Kowalski", GrossAmount = 1m, VisitCount = 1 } };
+
+    // Wrzesień bez pełnych danych KSeF: koszty własne są znane, ale dochód nie.
+    var report = BusinessReportCalculator.Build(invoices, Lookup, new DateOnly(2026, 11, 1), 3,
+        new Dictionary<string, string>(), new DateOnly(2026, 12, 4), knownDoctors, new DateOnly(2026, 10, 1), manual);
+    var sep = report.Find(2026, 9)!;
+    var oct = report.Find(2026, 10)!;
+    var nov = report.Find(2026, 11)!;
+    Require(!sep.CostsKnown && sep.ManualCostsTotal == 1800m && sep.Income is null && sep.Margin is null,
+        "Koszty własne sprawiają, że miesiąc bez danych KSeF wygląda na kompletny.");
+    Require(oct.Costs == 4500m && oct.ManualCostsTotal == 1800m && oct.TotalCosts == 6300m && oct.Income == 3700m &&
+            oct.Margin == 0.37m && oct.ManualCosts.Count == 1,
+        "Dochód i marża nie uwzględniają kosztów własnych.");
+    Require(nov.ManualCostsByKind[ManualCostKind.Social] == 1800m && nov.ManualCostsByKind[ManualCostKind.Taxes] == 700m &&
+            nov.Income == 12000m - 4000m - 2500m && nov.DoctorCosts == 4000m,
+        "Koszty własne miesiąca źle zsumowane według rodzaju.");
+    Require(report.TotalCosts == 6300m + 6500m && report.TotalManualCosts == 4300m && report.TotalIncome == 3700m + 5500m &&
+            report.DoctorCostShare == 8000m / 22000m,
+        "Sumy okresu źle uwzględniają koszty własne albo zmieniają udział lekarzy.");
+
+    var csv = BusinessReportCalculator.ToCsv(report).Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+    var header = csv[0].Split(';');
+    Require(header[2] == "Koszty brutto" && header[^1] == "Koszty razem (KSeF + własne)" && header[^2] == "Koszty własne razem" &&
+            header.Contains("Koszty własne: ZUS i składki") && header.Contains("Kategoria: Pozostałe"),
+        "Nagłówek CSV nie zawiera kolumn kosztów własnych albo zmienił istniejące kolumny.");
+    Require(csv[2].StartsWith("2026-10;10000,00;4500,00;", StringComparison.Ordinal) && csv[2].EndsWith(";1800,00;6300,00", StringComparison.Ordinal) &&
+            csv[2].Contains(";3700,00;", StringComparison.Ordinal),
+        "Wiersz CSV miesiąca z kosztami własnymi jest niepoprawny: " + csv[2]);
+    Require(csv[1].EndsWith(";1800,00;", StringComparison.Ordinal) && csv[1].Split(';').Length == header.Length,
+        "CSV miesiąca bez danych KSeF pokazuje sumę kosztów albo gubi koszty własne: " + csv[1]);
+
+    // Bez kosztów własnych raport liczy jak dotąd.
+    var plain = BusinessReportCalculator.Build(invoices, Lookup, new DateOnly(2026, 11, 1), 3,
+        new Dictionary<string, string>(), new DateOnly(2026, 12, 4), knownDoctors, new DateOnly(2026, 10, 1));
+    Require(plain.Find(2026, 10)!.Income == 5500m && plain.TotalManualCosts == 0m,
+        "Raport bez kosztów własnych zmienił wynik.");
 }
 
 static void TestSellerClassifier()
