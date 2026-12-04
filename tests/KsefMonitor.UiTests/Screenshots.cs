@@ -70,6 +70,13 @@ internal static class Screenshots
             settings.Show();
             Settle(settings, 3);
             Save(settings, Path.Combine(outputDirectory, "4-ustawienia.png"));
+            // Zakładka MyDR pokazuje licznik zapytań i akcje kosztujące limit API.
+            if (Descendants<TabControl>(settings).FirstOrDefault() is { Items.Count: > 1 } settingsTabs)
+            {
+                settingsTabs.SelectedIndex = 1;
+                Settle(settings, 2);
+                Save(settings, Path.Combine(outputDirectory, "5-ustawienia-mydr.png"));
+            }
             settings.Close();
         }
         catch (Exception exception)

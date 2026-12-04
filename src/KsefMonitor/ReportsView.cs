@@ -68,7 +68,7 @@ internal sealed class ReportsView : UserControl
     private readonly StackPanel _notes = new();
     private readonly Button _historyButton = new();
     private readonly Button _exportButton = new();
-    private readonly TextBlock _historyStatus = new() { FontSize = 11.5, Foreground = MutedBrush, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0), MaxWidth = 380 };
+    private readonly TextBlock _historyStatus = new() { FontSize = 11.5, Foreground = MutedBrush, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 12, 0), MaxWidth = 380 };
     private BusinessReport? _report;
     private bool _dirty = true;
     private bool _showAllSuppliers;
