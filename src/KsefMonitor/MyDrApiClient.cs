@@ -16,6 +16,7 @@ internal sealed class MyDrApiClient : IDisposable
     private const int PageSize = 100;
     private const int MaximumPages = 400;
     private static readonly TimeSpan DefaultMinimumRequestInterval = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan OAuthExchangeTimeout = TimeSpan.FromSeconds(30);
     private static readonly Uri ProductionBaseUri = new("https://edm.mydr.pl/secure/ext_api/");
     private static readonly HashSet<string> SafeOAuthErrorCodes = new(StringComparer.Ordinal)
     {
@@ -278,28 +279,36 @@ internal sealed class MyDrApiClient : IDisposable
             })
         };
 
-        using var response = await SendAsync(request, isOAuthRequest: true, cancellationToken).ConfigureAwait(false);
-        var token = await DeserializeAsync<MyDrRawToken>(
-            response,
-            "MyDR zwrócił niepoprawną odpowiedź podczas logowania.",
-            cancellationToken).ConfigureAwait(false);
+        // Po wysłaniu żądania MyDR od razu unieważnia dotychczasowy Refresh
+        // Token. Wymiany nie przerywamy więc zamykaniem aplikacji (np. przed
+        // aktualizacją) — ogranicza ją tylko własny limit czasu — aby nowy token
+        // zawsze dotarł do zapisu i nie trzeba było go wpisywać ponownie.
+        cancellationToken.ThrowIfCancellationRequested();
+        MyDrRawToken? token;
+        using (var exchangeTimeout = new CancellationTokenSource(OAuthExchangeTimeout))
+        {
+            try
+            {
+                using var response = await SendAsync(request, isOAuthRequest: true, exchangeTimeout.Token).ConfigureAwait(false);
+                token = await DeserializeAsync<MyDrRawToken>(
+                    response,
+                    "MyDR zwrócił niepoprawną odpowiedź podczas logowania.",
+                    exchangeTimeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (exchangeTimeout.IsCancellationRequested)
+            {
+                throw new TimeoutException("MyDR nie odpowiedział na czas podczas logowania.");
+            }
+        }
 
-        if (token is null ||
-            string.IsNullOrWhiteSpace(token.AccessToken) ||
-            token.ExpiresIn <= 0 ||
-            !string.Equals(token.TokenType, "Bearer", StringComparison.OrdinalIgnoreCase))
+        if (token is null)
             throw new MyDrApiException("MyDR zwrócił niepełne dane logowania.");
 
-        var scopes = token.Scope?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) ?? [];
-        if (token.Requires2Fa || !scopes.Contains("external_api", StringComparer.Ordinal))
-            throw new MyDrApiException("Dostęp MyDR wymaga potwierdzenia 2FA lub nie ma uprawnienia external_api.");
-
+        // Nowy Refresh Token zapisujemy przed dalszą walidacją odpowiedzi:
+        // nawet przy braku uprawnień poprzedni token jest już nieważny.
         string? rotatedRefreshToken = null;
         lock (_tokenStateLock)
         {
-            _accessToken = token.AccessToken;
-            _accessTokenValidUntilUtc = DateTimeOffset.UtcNow.AddSeconds(token.ExpiresIn);
-
             if (!string.IsNullOrWhiteSpace(token.RefreshToken) &&
                 !string.Equals(token.RefreshToken, _refreshToken, StringComparison.Ordinal))
             {
@@ -312,6 +321,21 @@ internal sealed class MyDrApiClient : IDisposable
         // Zapis musi nastąpić bezpośrednio po każdej rotacji, również gdy nowe
         // logowanie zostało wywołane automatycznie po odpowiedzi HTTP 401.
         if (rotatedRefreshToken is not null) _rotatedRefreshTokenHandler?.Invoke(rotatedRefreshToken);
+
+        if (string.IsNullOrWhiteSpace(token.AccessToken) ||
+            token.ExpiresIn <= 0 ||
+            !string.Equals(token.TokenType, "Bearer", StringComparison.OrdinalIgnoreCase))
+            throw new MyDrApiException("MyDR zwrócił niepełne dane logowania.");
+
+        var scopes = token.Scope?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) ?? [];
+        if (token.Requires2Fa || !scopes.Contains("external_api", StringComparer.Ordinal))
+            throw new MyDrApiException("Dostęp MyDR wymaga potwierdzenia 2FA lub nie ma uprawnienia external_api.");
+
+        lock (_tokenStateLock)
+        {
+            _accessToken = token.AccessToken;
+            _accessTokenValidUntilUtc = DateTimeOffset.UtcNow.AddSeconds(token.ExpiresIn);
+        }
 
         return new MyDrTokenResult(rotatedRefreshToken);
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -27,6 +28,7 @@ internal static class AppPaths
     public static string MetadataRateFile => Path.Combine(Root, "metadata-rate.dat");
     public static string MyDrCredentialsFile => Path.Combine(Root, "mydr-credentials.dat");
     public static string MyDrStateFile => Path.Combine(Root, "mydr-state.dat");
+    public static string KsefHistoryCoverageFile => Path.Combine(Root, "ksef-history.json");
     public static string LogFile => Path.Combine(Root, "app.log");
     public static string UpdateFailureFile => Path.Combine(Root, "update-failure.txt");
 
@@ -47,11 +49,15 @@ internal sealed class AppStore
         PropertyNameCaseInsensitive = true,
         Converters = { new JsonStringEnumConverter() }
     };
+    // Duże zaszyfrowane pliki stanu zapisujemy bez wcięć: krótszy zapis pod
+    // blokadą, a odczyt (również przez starsze wersje) pozostaje bez zmian.
+    private static readonly JsonSerializerOptions CompactJsonOptions = new(JsonOptions) { WriteIndented = false };
 
     private readonly object _gate = new();
     private readonly object _stateQueueGate = new();
     private Task _stateWriteTail = Task.CompletedTask;
     private string? _loadWarning;
+    private bool _stateWritesBlocked;
 
     public AppStore(ApplicationLog log) => Log = log;
 
@@ -116,8 +122,13 @@ internal sealed class AppStore
         }
     }
 
-    public AppSettings LoadSettings()
+    public AppSettings LoadSettings() => LoadSettings(out _);
+
+    // unreadable = plik istnieje, ale nie dał się odczytać. Pozwala odróżnić
+    // chwilową awarię odczytu od braku konfiguracji (np. tuż po aktualizacji).
+    public AppSettings LoadSettings(out bool unreadable)
     {
+        unreadable = false;
         lock (_gate)
         {
             try
@@ -127,7 +138,8 @@ internal sealed class AppStore
             }
             catch (Exception exception)
             {
-                RecordLoadWarning("Nie udało się odczytać ustawień.", exception);
+                unreadable = true;
+                RecordLoadWarning("Nie udało się odczytać pliku ustawień (settings.json). Zapisane dane nie zostały usunięte.", exception);
                 return new AppSettings();
             }
         }
@@ -141,25 +153,50 @@ internal sealed class AppStore
         }
     }
 
-    public AppState LoadState()
+    public AppState LoadState() => LoadState(out _);
+
+    public AppState LoadState(out bool unreadable)
     {
+        unreadable = false;
         lock (_gate)
         {
             try
             {
                 if (!FileOrBackupExists(AppPaths.StateFile)) return new AppState();
-                var state = ReadProtectedWithBackup(
-                    AppPaths.StateFile,
-                    "lokalnego cache faktur",
-                    clear => JsonSerializer.Deserialize<AppState>(clear, JsonOptions)) ?? new AppState();
-                state.NormalizeAfterLoad();
-                return state;
+                return ReadProtectedWithBackup(AppPaths.StateFile, "lokalnego cache faktur", DeserializeState)
+                       ?? new AppState();
             }
             catch (Exception exception)
             {
-                RecordLoadWarning("Nie udało się odczytać lokalnego cache faktur.", exception);
+                unreadable = true;
+                QuarantineUnreadableStateLocked(exception);
                 return new AppState();
             }
+        }
+    }
+
+    // Pusty stan po nieudanym odczycie nie może nadpisać jedynej kopii cache
+    // (oznaczeń „przeczytana”, pobranych XML). Nieczytelne pliki odkładamy pod
+    // inną nazwą; jeśli to się nie uda, wstrzymujemy zapis do restartu.
+    private void QuarantineUnreadableStateLocked(Exception exception)
+    {
+        var suffix = ".corrupt-" + DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+        try
+        {
+            if (File.Exists(AppPaths.StateFile)) File.Move(AppPaths.StateFile, AppPaths.StateFile + suffix);
+            if (File.Exists(AppPaths.StateFile + ".bak"))
+                File.Move(AppPaths.StateFile + ".bak", AppPaths.StateFile + ".bak" + suffix);
+            RecordLoadWarning(
+                "Nie udało się odczytać lokalnego cache faktur. Plik zachowano jako kopię, a lista faktur zostanie pobrana ponownie z KSeF.",
+                exception);
+        }
+        catch (Exception moveException)
+        {
+            _stateWritesBlocked = true;
+            RecordLoadWarning(
+                "Nie udało się odczytać lokalnego cache faktur. Do ponownego uruchomienia aplikacja nie zapisze go na dysku, aby nie nadpisać danych.",
+                exception);
+            Log.Warning("Pamięć lokalna", "Nie udało się odłożyć nieczytelnego cache faktur.", moveException);
         }
     }
 
@@ -198,7 +235,8 @@ internal sealed class AppStore
     {
         lock (_gate)
         {
-            var clear = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
+            if (_stateWritesBlocked) return;
+            var clear = JsonSerializer.SerializeToUtf8Bytes(state, CompactJsonOptions);
             try
             {
                 AtomicWrite(AppPaths.StateFile, WindowsDataProtection.Protect(clear));
@@ -210,8 +248,11 @@ internal sealed class AppStore
         }
     }
 
-    public string? LoadToken()
+    public string? LoadToken() => LoadToken(out _);
+
+    public string? LoadToken(out bool unreadable)
     {
+        unreadable = false;
         lock (_gate)
         {
             try
@@ -224,7 +265,8 @@ internal sealed class AppStore
             }
             catch (Exception exception)
             {
-                RecordLoadWarning("Nie udało się odczytać tokena KSeF.", exception);
+                unreadable = true;
+                RecordLoadWarning("Nie udało się odczytać zapisanego tokena KSeF (credential.dat). Token nie został usunięty.", exception);
                 return null;
             }
         }
@@ -328,26 +370,32 @@ internal sealed class AppStore
             if (File.Exists(AppPaths.TokenFile)) File.Delete(AppPaths.TokenFile);
             if (File.Exists(AppPaths.TokenFile + ".bak")) File.Delete(AppPaths.TokenFile + ".bak");
             if (File.Exists(AppPaths.TokenFile + ".tmp")) File.Delete(AppPaths.TokenFile + ".tmp");
+            if (File.Exists(AppPaths.TokenFile + ".corrupt")) File.Delete(AppPaths.TokenFile + ".corrupt");
         }
     }
 
-    public MyDrCredentials? LoadMyDrCredentials()
+    public MyDrCredentials? LoadMyDrCredentials() => LoadMyDrCredentials(out _);
+
+    public MyDrCredentials? LoadMyDrCredentials(out bool unreadable)
     {
+        unreadable = false;
         lock (_gate)
         {
             try
             {
                 if (!FileOrBackupExists(AppPaths.MyDrCredentialsFile)) return null;
-                var credentials = ReadProtectedWithBackup(
+                // Przy chwilowej blokadzie pliku nie sięgamy po .bak: zawiera on
+                // Refresh Token sprzed rotacji, który MyDR już unieważnił.
+                return ReadProtectedWithBackup(
                     AppPaths.MyDrCredentialsFile,
                     "danych dostępowych MyDR",
-                    clear => JsonSerializer.Deserialize<MyDrCredentials>(clear, JsonOptions),
-                    MyDrCredentialsProtectionPurpose);
-                credentials?.NormalizeAfterLoad();
-                return credentials;
+                    DeserializeMyDrCredentials,
+                    MyDrCredentialsProtectionPurpose,
+                    allowBackupWhenPrimaryLocked: false);
             }
             catch (Exception exception)
             {
+                unreadable = true;
                 RecordLoadWarning("Nie udało się odczytać danych dostępowych MyDR.", exception);
                 return null;
             }
@@ -382,7 +430,11 @@ internal sealed class AppStore
         ArgumentNullException.ThrowIfNull(credentials);
         lock (_gate)
         {
-            var current = LoadMyDrCredentials();
+            var current = LoadMyDrCredentials(out var unreadable);
+            // Nieczytelny plik to nie zmiana ustawień. Wyjątek IO pozwala
+            // wywołującemu zachować odnowiony token w pamięci i ponowić zapis.
+            if (unreadable)
+                throw new IOException("Nie udało się odczytać danych dostępowych MyDR przed zapisem odnowionego tokena.");
             if (current is null || current.ConnectionId != expectedConnectionId) return false;
             SaveMyDrCredentials(credentials);
             return true;
@@ -397,25 +449,29 @@ internal sealed class AppStore
         }
     }
 
-    public MyDrState LoadMyDrState()
+    public MyDrState LoadMyDrState() => LoadMyDrState(out _);
+
+    // unreadable = plik historii istnieje, ale nie dał się odczytać. Wywołujący
+    // nie może wtedy zapisywać ani podmieniać stanu, bo skasowałby historię.
+    public MyDrState LoadMyDrState(out bool unreadable)
     {
+        unreadable = false;
         lock (_gate)
         {
             try
             {
                 if (!FileOrBackupExists(AppPaths.MyDrStateFile)) return new MyDrState();
-                var state = ReadProtectedWithBackup(
-                                AppPaths.MyDrStateFile,
-                                "lokalnego podsumowania MyDR",
-                                clear => JsonSerializer.Deserialize<MyDrState>(clear, JsonOptions),
-                                MyDrStateProtectionPurpose)
-                            ?? new MyDrState();
-                state.NormalizeAfterLoad();
-                return state;
+                return ReadProtectedWithBackup(
+                           AppPaths.MyDrStateFile,
+                           "lokalnego podsumowania MyDR",
+                           DeserializeMyDrState,
+                           MyDrStateProtectionPurpose)
+                       ?? new MyDrState();
             }
             catch (Exception exception)
             {
-                RecordLoadWarning("Nie udało się odczytać lokalnego podsumowania MyDR.", exception);
+                unreadable = true;
+                RecordLoadWarning("Nie udało się odczytać historii MyDR. Dane nie zostały usunięte.", exception);
                 return new MyDrState();
             }
         }
@@ -457,7 +513,7 @@ internal sealed class AppStore
 
     private static byte[] ProtectMyDrStateSnapshot(MyDrState snapshot)
     {
-        var clear = JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonOptions);
+        var clear = JsonSerializer.SerializeToUtf8Bytes(snapshot, CompactJsonOptions);
         try
         {
             return WindowsDataProtection.Protect(clear, MyDrStateProtectionPurpose);
@@ -473,6 +529,8 @@ internal sealed class AppStore
         if (File.Exists(path)) File.Delete(path);
         if (File.Exists(path + ".bak")) File.Delete(path + ".bak");
         if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
+        // Kopia uszkodzonego pliku też zawiera (zaszyfrowane) dane konta.
+        if (File.Exists(path + ".corrupt")) File.Delete(path + ".corrupt");
     }
 
     // Antywirus, indeksowanie lub kopia zapasowa potrafią na chwilę zablokować
@@ -559,7 +617,33 @@ internal sealed class AppStore
         }
     }
 
-    private static AppSettings DeserializeSettings(string json)
+    // Statyczne deserializatory są wspólne dla odczytu z dysku i testów
+    // zgodności formatów zapisanych przez starsze wersje aplikacji.
+    internal static AppState DeserializeState(byte[] clear)
+    {
+        var state = JsonSerializer.Deserialize<AppState>(clear, JsonOptions)
+                    ?? throw new InvalidDataException("Plik cache faktur nie zawiera danych.");
+        state.NormalizeAfterLoad();
+        return state;
+    }
+
+    internal static MyDrState DeserializeMyDrState(byte[] clear)
+    {
+        var state = JsonSerializer.Deserialize<MyDrState>(clear, JsonOptions)
+                    ?? throw new InvalidDataException("Plik historii MyDR nie zawiera danych.");
+        state.NormalizeAfterLoad();
+        return state;
+    }
+
+    internal static MyDrCredentials DeserializeMyDrCredentials(byte[] clear)
+    {
+        var credentials = JsonSerializer.Deserialize<MyDrCredentials>(clear, JsonOptions)
+                          ?? throw new InvalidDataException("Plik danych MyDR nie zawiera danych.");
+        credentials.NormalizeAfterLoad();
+        return credentials;
+    }
+
+    internal static AppSettings DeserializeSettings(string json)
     {
         var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
         settings.Nip ??= string.Empty;
@@ -583,17 +667,17 @@ internal sealed class AppStore
         {
             var backup = path + ".bak";
             if (!File.Exists(backup)) throw;
+            T value;
             try
             {
-                var value = deserialize(File.ReadAllText(backup));
-                File.Copy(backup, path, overwrite: true);
-                RecordLoadWarning($"Odzyskano {description} z kopii zapasowej.", primaryException);
-                return value;
+                value = deserialize(WithTransientIoRetry(() => File.ReadAllText(backup)));
             }
             catch
             {
                 throw new InvalidDataException($"Uszkodzony plik {description} i jego kopia zapasowa.", primaryException);
             }
+            CompleteBackupRecovery(path, backup, description, primaryException);
+            return value;
         }
     }
 
@@ -601,7 +685,8 @@ internal sealed class AppStore
         string path,
         string description,
         Func<byte[], T?> deserialize,
-        string? protectionPurpose = null)
+        string? protectionPurpose = null,
+        bool allowBackupWhenPrimaryLocked = true)
     {
         try
         {
@@ -611,17 +696,73 @@ internal sealed class AppStore
         {
             var backup = path + ".bak";
             if (!File.Exists(backup)) throw;
+            if (!allowBackupWhenPrimaryLocked && IsTransientIoFailure(primaryException)) throw;
+            T? value;
             try
             {
-                var value = ReadProtected(backup, deserialize, protectionPurpose);
-                File.Copy(backup, path, overwrite: true);
-                RecordLoadWarning($"Odzyskano {description} z kopii zapasowej.", primaryException);
-                return value;
+                value = ReadProtected(backup, deserialize, protectionPurpose);
             }
             catch
             {
                 throw new InvalidDataException($"Uszkodzony plik {description} i jego kopia zapasowa.", primaryException);
             }
+            CompleteBackupRecovery(path, backup, description, primaryException);
+            return value;
+        }
+    }
+
+    // Poprawnie odczytana kopia jest zwracana zawsze, nawet gdy nie uda się
+    // jej przywrócić na miejsce pliku głównego. Plik zablokowany (a nie
+    // uszkodzony) zostawiamy w spokoju, bo zwykle zawiera nowsze dane.
+    private void CompleteBackupRecovery(string path, string backup, string description, Exception primaryException)
+    {
+        if (IsTransientIoFailure(primaryException))
+        {
+            RecordLoadWarning($"Plik {description} był chwilowo niedostępny. Użyto kopii zapasowej.", primaryException);
+            return;
+        }
+
+        try
+        {
+            // Uszkodzony plik zachowujemy do diagnozy zamiast go nadpisywać.
+            if (File.Exists(path)) File.Copy(path, path + ".corrupt", overwrite: true);
+            File.Copy(backup, path, overwrite: true);
+        }
+        catch (Exception restoreException)
+        {
+            Log.Warning("Pamięć lokalna", $"Nie udało się przywrócić pliku {description} z kopii zapasowej.", restoreException);
+        }
+        RecordLoadWarning($"Odzyskano {description} z kopii zapasowej.", primaryException);
+    }
+
+    // Znacznik zakresu historii KSeF pobranej w całości. Celowo osobny plik:
+    // zawiera chwilę ostatniej synchronizacji, więc po uruchomieniu starszej
+    // wersji (która przycina historię) przestaje pasować do invoices.dat.
+    public KsefHistoryCoverage? LoadKsefHistoryCoverage()
+    {
+        try
+        {
+            lock (_gate)
+            {
+                if (!File.Exists(AppPaths.KsefHistoryCoverageFile)) return null;
+                return JsonSerializer.Deserialize<KsefHistoryCoverage>(
+                    WithTransientIoRetry(() => File.ReadAllText(AppPaths.KsefHistoryCoverageFile)), JsonOptions);
+            }
+        }
+        catch (Exception exception)
+        {
+            Log.Warning("Pamięć lokalna", "Nie odczytano znacznika zakresu historii KSeF. Historia zostanie uzupełniona ponownie.", exception);
+            return null;
+        }
+    }
+
+    public void SaveKsefHistoryCoverage(KsefHistoryCoverage coverage)
+    {
+        ArgumentNullException.ThrowIfNull(coverage);
+        lock (_gate)
+        {
+            if (_stateWritesBlocked) return;
+            AtomicWrite(AppPaths.KsefHistoryCoverageFile, JsonSerializer.SerializeToUtf8Bytes(coverage, JsonOptions));
         }
     }
 
@@ -656,6 +797,8 @@ internal sealed class AppStore
     public bool HasStoredToken() => FileOrBackupExists(AppPaths.TokenFile);
     public bool HasStoredMyDrCredentials() => FileOrBackupExists(AppPaths.MyDrCredentialsFile);
 }
+
+internal sealed record KsefHistoryCoverage(DateOnly FromMonth, DateTimeOffset LastSuccessfulSyncUtc);
 
 internal static class WindowsDataProtection
 {

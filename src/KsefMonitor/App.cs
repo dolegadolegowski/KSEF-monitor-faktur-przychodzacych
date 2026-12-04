@@ -78,7 +78,6 @@ internal sealed class App : System.Windows.Application
         Resources[SystemFonts.MessageFontSizeKey] = 14d;
 
         _log = new ApplicationLog(AppPaths.LogFile);
-        UpdateInstaller.CleanupStaleArtifacts(_log);
         var version = Assembly.GetExecutingAssembly().GetName().Version;
         _log.Info("Aplikacja", $"Uruchomiono KSeF Monitor v{version?.Major ?? 0}.{version?.Minor ?? 0}.{Math.Max(0, version?.Build ?? 0)} na {Environment.OSVersion}.");
         _store = new AppStore(_log);
@@ -153,6 +152,9 @@ internal sealed class App : System.Windows.Application
         {
             if (invocation is not null) UpdateInstaller.SignalPostUpdateHealth(invocation, log);
             UpdateInstaller.RecoverInterruptedSessionsAfterStartup(log);
+            // Porządkowanie starych sesji liczy skróty dużych plików EXE.
+            // Robimy to w tle, po sygnale zdrowia, aby nie opóźniać pokazania okna.
+            UpdateInstaller.CleanupStaleArtifacts(log);
         }).ConfigureAwait(false);
     }
 

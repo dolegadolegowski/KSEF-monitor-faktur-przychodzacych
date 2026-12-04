@@ -42,7 +42,12 @@ internal sealed class MyDrSynchronizationService : IDisposable
     private DateTimeOffset? _sameDayRetryAtUtc;
     private int _sameDayRetryCount;
     private DateOnly? _sameDayRetryDate;
-    private readonly MyDrState _state;
+    // Podmieniany wyłącznie pod _stateGate, gdy nieczytelny przy starcie plik
+    // historii uda się odczytać przy kolejnej próbie synchronizacji.
+    private MyDrState _state;
+    private int _stateUnreadable;
+    private static readonly TimeSpan ShutdownAuthenticationWait = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan UnreadableStateRetryInterval = TimeSpan.FromMinutes(30);
     private Timer? _timer;
     private DateTimeOffset? _nextScheduledSyncUtc;
     private int _configurationVersion;
@@ -61,7 +66,16 @@ internal sealed class MyDrSynchronizationService : IDisposable
         _log = store.Log;
         _credentials = store.LoadMyDrCredentials();
         Volatile.Write(ref _isConfigured, _credentials is { IsConfigured: true } ? 1 : 0);
-        _state = store.LoadMyDrState();
+        _state = store.LoadMyDrState(out var stateUnreadable);
+        if (stateUnreadable)
+        {
+            // Pusty stan zastępczy nie może zostać przypięty do konta ani
+            // zapisany: nadpisałby całą historię obrotu i jej kopię .bak.
+            Volatile.Write(ref _stateUnreadable, 1);
+            _state.LastError = "Nie udało się odczytać historii MyDR. Dane nie zostały usunięte; aplikacja ponowi odczyt przy następnym odświeżeniu.";
+            _log.Warning("MyDR", "Plik historii MyDR istnieje, ale nie został odczytany. Wstrzymano zapis stanu MyDR.");
+            return;
+        }
 
         var connectionId = _credentials is { IsConfigured: true }
             ? _credentials.ConnectionId
@@ -199,7 +213,10 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 var connectionId = loaded is { IsConfigured: true } ? loaded.ConnectionId : Guid.Empty;
                 lock (_stateGate)
                 {
-                    if (_state.BindToConnection(connectionId)) _store.ReplaceMyDrState(_state);
+                    // Historii, której nie udało się odczytać, nie wolno podmieniać.
+                    // Powiązanie z kontem nastąpi po jej poprawnym odczycie.
+                    if (Volatile.Read(ref _stateUnreadable) == 0 && _state.BindToConnection(connectionId))
+                        _store.ReplaceMyDrState(_state);
                 }
             }
         }
@@ -299,6 +316,14 @@ internal sealed class MyDrSynchronizationService : IDisposable
                 configurationVersionAtStart = _configurationVersion;
                 configurationToken = _configurationChanged.Token;
                 credentials = _credentials.Snapshot();
+            }
+
+            if (!TryRecoverUnreadableState(configurationVersionAtStart))
+            {
+                const string storageMessage = "Nie udało się odczytać zapisanej historii MyDR. Dane nie zostały usunięte; odświeżanie zostanie wznowione po poprawnym odczycie.";
+                SetStatus(storageMessage, StatusSeverity.Error);
+                if (manual) throw new InvalidOperationException(storageMessage);
+                return;
             }
 
             linkedConfiguration = CancellationTokenSource.CreateLinkedTokenSource(operationToken, configurationToken);
@@ -524,6 +549,47 @@ internal sealed class MyDrSynchronizationService : IDisposable
         }
     }
 
+    // Ponawia odczyt historii MyDR, która przy starcie była nieczytelna
+    // (np. zablokowana przez antywirusa lub kopię zapasową). Dopiero po udanym
+    // odczycie stan może zostać przypięty do konta i zapisany.
+    private bool TryRecoverUnreadableState(int configurationVersion)
+    {
+        if (Volatile.Read(ref _stateUnreadable) == 0) return true;
+        var reloaded = _store.LoadMyDrState(out var unreadable);
+        if (unreadable)
+        {
+            // Bez tego harmonogram uznałby dzień za niesprawdzony i ponawiał
+            // próbę natychmiast w pętli. Kolejny odczyt za pół godziny.
+            var now = DateTimeOffset.UtcNow;
+            var today = MyDrDailySchedule.GetWarsawDate(now);
+            lock (_stateGate) _state.LastCheckLocalDate = today;
+            lock (_scheduleGate)
+            {
+                _sameDayRetryAtUtc = now + UnreadableStateRetryInterval;
+                _sameDayRetryDate = today;
+            }
+            return false;
+        }
+
+        lock (_configurationGate)
+        {
+            if (configurationVersion != _configurationVersion)
+                throw new OperationCanceledException("Dane dostępowe MyDR zmieniły się podczas synchronizacji.");
+            var connectionId = _credentials is { IsConfigured: true } current ? current.ConnectionId : Guid.Empty;
+            lock (_stateGate)
+            {
+                var connectionChanged = reloaded.BindToConnection(connectionId);
+                var schemaUpgraded = reloaded.UpgradeDoctorTurnoverSchema();
+                if (connectionChanged) _store.ReplaceMyDrState(reloaded);
+                else if (schemaUpgraded) _store.SaveMyDrState(reloaded);
+                _state = reloaded;
+                Volatile.Write(ref _stateUnreadable, 0);
+            }
+        }
+        _log.Info("MyDR", "Ponownie odczytano zapisaną historię MyDR.");
+        return true;
+    }
+
     private MyDrCredentials PersistRotatedRefreshToken(
         int configurationVersion,
         MyDrCredentials credentials,
@@ -534,10 +600,11 @@ internal sealed class MyDrSynchronizationService : IDisposable
             string.Equals(credentials.RefreshToken, rotatedRefreshToken, StringComparison.Ordinal))
             return credentials;
 
-        cancellationToken.ThrowIfCancellationRequested();
+        // Bez sprawdzania anulowania: MyDR już unieważnił poprzedni token, więc
+        // nowy musi zostać zapisany także podczas zamykania aplikacji (np. przed
+        // instalacją aktualizacji). Zmianę konta wykrywa wersja konfiguracji.
         lock (_configurationGate)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             if (configurationVersion != _configurationVersion ||
                 _credentials is null ||
                 _credentials.ConnectionId != credentials.ConnectionId)
@@ -623,6 +690,8 @@ internal sealed class MyDrSynchronizationService : IDisposable
             lock (_stateGate)
             {
                 _state.LastError = message;
+                // Zastępczy pusty stan nie może nadpisać nieodczytanej historii.
+                if (Volatile.Read(ref _stateUnreadable) != 0) return;
                 try
                 {
                     _store.SaveMyDrState(_state);
@@ -639,7 +708,7 @@ internal sealed class MyDrSynchronizationService : IDisposable
     {
         try
         {
-            if (configurationVersion < 0) return;
+            if (configurationVersion < 0 || Volatile.Read(ref _stateUnreadable) != 0) return;
             var delay = retryAfter is { } serverDelay && serverDelay > TimeSpan.Zero
                 ? serverDelay
                 : TimeSpan.FromMinutes(15);
@@ -908,6 +977,14 @@ internal sealed class MyDrSynchronizationService : IDisposable
         _shutdown.Cancel();
         CancelTimerWithoutNotification();
         lock (_configurationGate) _configurationChanged.Cancel();
+        // Zwykłe zapytania kończą się od razu po anulowaniu. Trwającej wymiany
+        // Refresh Tokena nie przerywamy, więc chwilę czekamy na jej zakończenie
+        // i zapis nowego tokena (znacznie krócej niż 60 s, na które czeka
+        // pomocnik aktualizacji).
+        // Kontynuacje używają ConfigureAwait(false), więc oczekiwanie w wątku UI
+        // nie powoduje zakleszczenia.
+        if (IsSynchronizing && !SpinWait.SpinUntil(() => !IsSynchronizing, ShutdownAuthenticationWait))
+            _log.Warning("MyDR", "Odświeżanie MyDR nie zakończyło się przed zamknięciem aplikacji.");
         TryPersistUnsavedRotatedCredentials();
 
         bool disposePrimitivesNow;

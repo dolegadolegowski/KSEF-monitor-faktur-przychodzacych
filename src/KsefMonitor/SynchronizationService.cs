@@ -24,7 +24,15 @@ internal sealed class InvoiceContentPendingException : Exception
 internal sealed class SynchronizationService : IDisposable
 {
     public static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(15);
-    public const int VisibleHistoryMonthsBack = 3;
+    // Bieżący miesiąc i 11 poprzednich: pełny rok faktur kosztowych do raportów.
+    public const int VisibleHistoryMonthsBack = 11;
+    // Zakres przechowywany przez wersje do 0.8.0. Po powrocie do takiej wersji
+    // starsze miesiące mogły zostać przycięte, więc tylko ten zakres uznajemy
+    // za na pewno znany użytkownikowi (bez oznaczania reszty jako NOWA).
+    private const int LegacyVisibleHistoryMonthsBack = 3;
+    // Przy pierwszym pobraniu (brak lokalnej historii) NOWA zostają tylko
+    // dokumenty, które trafiły do KSeF w ostatniej dobie.
+    private static readonly TimeSpan InitialLoadNewInvoiceWindow = TimeSpan.FromHours(24);
     private static readonly TimeSpan FailureRetryInterval = SyncInterval;
     private static readonly TimeSpan BusyRetryInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan InvoiceDownloadInterval = TimeSpan.FromSeconds(4);
@@ -57,15 +65,23 @@ internal sealed class SynchronizationService : IDisposable
     private int _disposed;
     private int _disposeSetupCompleted;
     private int _primitivesDisposed;
+    private int _lastSyncFailed;
+    private bool _configurationUnreadable;
+    // Najstarszy miesiąc pobrany w całości, potwierdzony znacznikiem zgodnym
+    // z bieżącym invoices.dat. Dostęp wyłącznie pod _stateGate.
+    private DateOnly? _historyCoverageFromMonth;
 
     public SynchronizationService(AppStore store)
     {
         _shutdownToken = _shutdown.Token;
         _store = store;
         _log = store.Log;
-        _settings = store.LoadSettings();
-        _token = store.LoadToken();
-        State = store.LoadState();
+        _settings = store.LoadSettings(out var settingsUnreadable);
+        _token = store.LoadToken(out var tokenUnreadable);
+        _configurationUnreadable = settingsUnreadable || tokenUnreadable;
+        State = store.LoadState(out var stateUnreadable);
+        if (stateUnreadable)
+            _log.Warning("Synchronizacja", "Lokalny cache faktur był nieczytelny. Lista zostanie pobrana od nowa bez oznaczania historii jako nowej.");
         var persistedAttempts = store.LoadDownloadAttempts();
         if (persistedAttempts is not null)
             State.InvoiceDownloadAttemptsUtc = persistedAttempts;
@@ -77,27 +93,59 @@ internal sealed class SynchronizationService : IDisposable
 
         var normalizedNip = NipValidator.IsValid(_settings.Nip) ? NipValidator.Normalize(_settings.Nip) : string.Empty;
         var stateChanged = State.BindToContext(normalizedNip);
-        if (State.HistoryMonthsBack < VisibleHistoryMonthsBack)
+        var now = DateTimeOffset.UtcNow;
+        // Znacznik zakresu jest ważny tylko dla tego samego zapisu stanu.
+        // Starsza wersja po udanej synchronizacji zmienia LastSuccessfulSyncUtc
+        // i przycina historię, więc po powrocie do nowej wersji trzeba ją uzupełnić.
+        if (store.LoadKsefHistoryCoverage() is { } coverage &&
+            State.LastSuccessfulSyncUtc is { } lastSync &&
+            coverage.LastSuccessfulSyncUtc == lastSync)
+            _historyCoverageFromMonth = coverage.FromMonth;
+
+        var hasExistingBaseline = State.PermanentStorageHwmDate is not null
+                                  || State.LastSuccessfulSyncUtc is not null
+                                  || State.Invoices.Count > 0;
+        var legacyUpgrade = State.HistoryMonthsBack < VisibleHistoryMonthsBack;
+        var coverageMissing = _historyCoverageFromMonth is not { } coveredFrom ||
+                              coveredFrom > KsefHistoryWindow.GetOldestVisibleMonth(now);
+        if (legacyUpgrade || hasExistingBaseline && coverageMissing)
         {
-            // Po aktualizacji zakresu historii cofamy HWM dokładnie raz. Inaczej
-            // istniejący cache pobierałby wyłącznie nowe dokumenty i starsze
-            // miesiące pozostałyby puste mimo dostępnej nawigacji.
-            var hasExistingBaseline = State.PermanentStorageHwmDate is not null
-                                      || State.LastSuccessfulSyncUtc is not null
-                                      || State.Invoices.Count > 0;
-            if (hasExistingBaseline)
+            // Po rozszerzeniu zakresu historii cofamy HWM. Inaczej istniejący
+            // cache pobierałby wyłącznie nowe dokumenty i starsze miesiące
+            // pozostałyby puste mimo dostępnej nawigacji i raportów.
+            if (hasExistingBaseline && State.HistoricalBackfillBeforeIssueDate is null)
             {
-                var previousMonthsBack = Math.Max(1, State.HistoryMonthsBack);
-                var firstCurrentMonth = new DateOnly(DateTime.Today.Year, DateTime.Today.Month, 1);
-                State.HistoricalBackfillBeforeIssueDate = firstCurrentMonth.AddMonths(-previousMonthsBack);
+                // Dokumenty sprzed znanego dotąd zakresu są historią, nie
+                // nowością: nie dostaną etykiety NOWA ani powiadomienia.
+                var previousMonthsBack = legacyUpgrade
+                    ? Math.Max(1, State.HistoryMonthsBack)
+                    : LegacyVisibleHistoryMonthsBack;
+                State.HistoricalBackfillBeforeIssueDate =
+                    KsefHistoryWindow.GetCurrentMonth(now).AddMonths(-previousMonthsBack);
             }
+            // Wznowienie zapytania z węższego zakresu pominęłoby starsze miesiące,
+            // a zatwierdzenie i tak uznałoby uzupełnianie za zakończone.
+            if (State.MetadataCheckpoint is { } checkpoint && checkpoint.From > KsefHistoryWindow.GetQueryStart(now))
+                State.MetadataCheckpoint = null;
             State.HistoryMonthsBack = VisibleHistoryMonthsBack;
             State.LastSuccessfulSyncUtc = null;
             State.LastMetadataSyncAttemptUtc = null;
             State.PermanentStorageHwmDate = null;
+            _historyCoverageFromMonth = null;
             stateChanged = true;
+            if (hasExistingBaseline)
+                _log.Info("Synchronizacja", "Uzupełnianie historii faktur KSeF do 12 miesięcy. Starsze dokumenty nie będą oznaczone jako nowe.");
         }
-        if (stateChanged) store.SaveState(State);
+        if (!stateChanged) return;
+        try
+        {
+            store.SaveState(State);
+        }
+        catch (Exception exception)
+        {
+            // Stan w pamięci jest poprawny i zostanie zapisany przy synchronizacji.
+            _log.Error("Pamięć lokalna", "Nie udało się zapisać lokalnego cache faktur podczas uruchamiania.", exception);
+        }
     }
 
     private AppState State { get; }
@@ -109,6 +157,31 @@ internal sealed class SynchronizationService : IDisposable
             lock (_configurationGate) return _settings.IsConfigured && !string.IsNullOrWhiteSpace(_token);
         }
     }
+    // Ostatnia zakończona synchronizacja listy faktur nie powiodła się.
+    // Przerwanie (zamykanie, zmiana ustawień) i lokalny limit zapytań nie
+    // zmieniają tej flagi; kasuje ją dopiero udana synchronizacja.
+    public bool LastSyncFailed => Volatile.Read(ref _lastSyncFailed) != 0;
+
+    public bool NotificationsEnabled
+    {
+        get
+        {
+            lock (_configurationGate) return _settings.NotificationsEnabled;
+        }
+    }
+
+    // Zapisany NIP lub token istnieje na dysku, ale ostatni odczyt się nie
+    // powiódł (blokada pliku, błąd DPAPI). To nie jest brak konfiguracji:
+    // interfejs nie powinien prosić o ponowne wpisanie danych, tylko ponowić
+    // odczyt przez UpdateConfiguration().
+    public bool ConfigurationUnreadable
+    {
+        get
+        {
+            lock (_configurationGate) return _configurationUnreadable;
+        }
+    }
+
     public DateTimeOffset? NextScheduledSyncUtc
     {
         get
@@ -127,7 +200,9 @@ internal sealed class SynchronizationService : IDisposable
         if (!IsConfigured)
         {
             CancelScheduledSync();
-            SetStatus("Skonfiguruj NIP i token KSeF.");
+            SetStatus(ConfigurationUnreadable
+                ? "Nie udało się odczytać zapisanego NIP-u lub tokena KSeF. Dane nie zostały usunięte."
+                : "Skonfiguruj NIP i token KSeF.", ConfigurationUnreadable ? StatusSeverity.Error : StatusSeverity.Information);
             return;
         }
 
@@ -179,14 +254,23 @@ internal sealed class SynchronizationService : IDisposable
 
     public void UpdateConfiguration()
     {
-        var newSettings = _store.LoadSettings();
-        var newToken = _store.LoadToken();
+        var newSettings = _store.LoadSettings(out var settingsUnreadable);
+        var newToken = _store.LoadToken(out var tokenUnreadable);
         CancellationTokenSource? obsoleteConfiguration = null;
         bool connectionChanged;
         bool contextChanged;
         bool synchronizing;
+        Task persistence = Task.CompletedTask;
         lock (_configurationGate)
         {
+            // Chwilowo nieczytelny plik nie oznacza usunięcia konfiguracji.
+            // Zachowujemy wtedy ostatnio poprawnie odczytaną wartość.
+            if (settingsUnreadable) newSettings = _settings;
+            if (tokenUnreadable) newToken = _token;
+            _configurationUnreadable = (settingsUnreadable || tokenUnreadable) &&
+                                       !(newSettings.IsConfigured && !string.IsNullOrWhiteSpace(newToken));
+            if (settingsUnreadable || tokenUnreadable)
+                _log.Warning("Synchronizacja", "Nie odczytano zapisanych ustawień KSeF. Zachowano poprzednią konfigurację.");
             var oldNip = NipValidator.Normalize(_settings.Nip);
             var newNip = NipValidator.Normalize(newSettings.Nip);
             connectionChanged = !string.Equals(oldNip, newNip, StringComparison.Ordinal)
@@ -214,11 +298,16 @@ internal sealed class SynchronizationService : IDisposable
             {
                 lock (_stateGate)
                 {
-                    if (State.BindToContext(newNip)) _store.SaveState(State);
+                    if (State.BindToContext(newNip))
+                    {
+                        _historyCoverageFromMonth = null;
+                        persistence = _store.SaveStateAsync(State);
+                    }
                 }
             }
         }
 
+        ObserveBackgroundPersistence(persistence);
         obsoleteConfiguration?.Cancel();
         obsoleteConfiguration?.Dispose();
         if (contextChanged) RaiseStateChanged();
@@ -230,6 +319,8 @@ internal sealed class SynchronizationService : IDisposable
         }
 
         if (connectionChanged) Start();
+        else if (settingsUnreadable || tokenUnreadable)
+            SetStatus("Nie udało się odczytać zapisanych ustawień KSeF. Dane nie zostały usunięte — spróbuj ponownie za chwilę.", StatusSeverity.Error);
         else SetStatus("Ustawienia zapisane.");
     }
 
@@ -506,15 +597,18 @@ internal sealed class SynchronizationService : IDisposable
             }
             linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, configurationToken);
             var syncToken = linkedCancellation.Token;
+            Task blockClearPersistence = Task.CompletedTask;
             var apiRetryAt = WithCurrentConfiguration(configurationVersionAtStart, () =>
             {
                 var now = DateTimeOffset.UtcNow;
                 if (State.ApiBlockedUntilUtc is not { } blockedUntil) return (DateTimeOffset?)null;
                 if (blockedUntil > now) return blockedUntil;
                 State.ApiBlockedUntilUtc = null;
-                _store.SaveState(State);
+                blockClearPersistence = _store.SaveStateAsync(State);
                 return null;
             }, syncToken);
+            // Zapis wykonuje się poza blokadami, aby interfejs nie czekał na dysk.
+            ObserveBackgroundPersistence(blockClearPersistence);
             if (apiRetryAt is { } retryAt)
             {
                 var retryAfter = retryAt - DateTimeOffset.UtcNow;
@@ -536,8 +630,9 @@ internal sealed class SynchronizationService : IDisposable
                 var initialFrom = GetInitialFromDate();
                 var from = State.MetadataCheckpoint?.From ??
                     (savedHwm is { } hwm && hwm > initialFrom ? hwm : initialFrom);
+                // Czas próby trzymamy tylko w pamięci: nikt go nie odczytuje,
+                // a pełny zapis cache przy każdej synchronizacji blokował interfejs.
                 State.LastMetadataSyncAttemptUtc = DateTimeOffset.UtcNow;
-                _store.SaveState(State);
                 return (From: from, UsesSavedHwm: savedHwm is not null && from == savedHwm,
                     Checkpoint: State.MetadataCheckpoint?.Snapshot());
             }, syncToken);
@@ -568,39 +663,77 @@ internal sealed class SynchronizationService : IDisposable
             }
             syncToken.ThrowIfCancellationRequested();
 
-            // Metadane, HWM i czyszczenie zakresu są jednym atomowym zatwierdzeniem
-            // dla konkretnego NIP-u. Zmiana konfiguracji nie może domieszać danych.
-            var newInvoices = WithCurrentConfiguration(configurationVersionAtStart, () =>
+            // Metadane, HWM, czyszczenie zakresu i czas synchronizacji są jednym
+            // atomowym zatwierdzeniem dla konkretnego NIP-u. Zmiana konfiguracji
+            // nie może domieszać danych. Pełny zapis na dysk odbywa się już poza
+            // blokadami, aby lista w oknie nie czekała na szyfrowanie i zapis pliku.
+            var commitNow = DateTimeOffset.UtcNow;
+            var fullRange = recoveredHwm || queryPlan.From <= KsefHistoryWindow.GetQueryStart(commitNow);
+            Task commitPersistence = Task.CompletedTask;
+            var commit = WithCurrentConfiguration(configurationVersionAtStart, () =>
             {
-                var added = MergeMetadataLocked(result.Invoices);
-                PruneInvoicesOutsideVisibleRangeLocked();
-                if (recoveredHwm)
+                var wasBackfill = State.HistoricalBackfillBeforeIssueDate is not null;
+                // Pierwsze pobranie bez lokalnej historii (nowa instalacja, zmiana
+                // NIP-u, odtworzony cache) nie może oznaczyć całego roku jako NOWA.
+                var initialLoad = State.Invoices.Count == 0 &&
+                                  State.PermanentStorageHwmDate is null &&
+                                  State.LastSuccessfulSyncUtc is null &&
+                                  !wasBackfill;
+                var added = MergeMetadataLocked(result.Invoices, initialLoad, commitNow);
+                var pruned = PruneInvoicesOutsideVisibleRangeLocked(commitNow);
+                // Dokument odebrany w zakresie, ale wystawiony przed jego początkiem,
+                // nie jest widoczny na liście, więc nie może być zgłoszony jako nowy.
+                var hiddenAdded = added.Where(invoice => pruned.Contains(invoice.KsefNumber)).ToList();
+                if (hiddenAdded.Count > 0)
+                {
+                    added.RemoveAll(invoice => pruned.Contains(invoice.KsefNumber));
+                    _log.Info("Synchronizacja", $"Pominięto dokumenty wystawione przed widocznym zakresem historii: {string.Join(", ", hiddenAdded.Select(invoice => invoice.KsefNumber))}.");
+                }
+                // Zatwierdzone zapytanie rozpoczęte przed zapisanym HWM to pełne
+                // odtworzenie zakresu (np. po odrzuceniu HWM przez KSeF), więc jego
+                // HWM jest wiarygodny także wtedy, gdy jest wcześniejszy od zapisanego.
+                if (recoveredHwm || State.PermanentStorageHwmDate is { } savedHwm && queryPlan.From < savedHwm)
                     State.PermanentStorageHwmDate = result.PermanentStorageHwmDate;
                 else if (result.PermanentStorageHwmDate is { } hwm &&
                          (State.PermanentStorageHwmDate is null || hwm > State.PermanentStorageHwmDate))
                     State.PermanentStorageHwmDate = hwm;
                 State.HistoricalBackfillBeforeIssueDate = null;
                 State.MetadataCheckpoint = null;
-                _store.SaveState(State);
-                return added.Select(invoice => invoice.Snapshot()).ToList();
+                State.LastSuccessfulSyncUtc = commitNow;
+                if (fullRange) _historyCoverageFromMonth = KsefHistoryWindow.GetOldestVisibleMonth(commitNow);
+                commitPersistence = _store.SaveStateAsync(State);
+                return (Added: added.Select(invoice => invoice.Snapshot()).ToList(),
+                    Coverage: _historyCoverageFromMonth,
+                    Backfill: wasBackfill);
             }, syncToken);
+            await commitPersistence.ConfigureAwait(false);
+            if (commit.Coverage is { } coveredMonth) TrySaveHistoryCoverage(new KsefHistoryCoverage(coveredMonth, commitNow));
+            Volatile.Write(ref _lastSyncFailed, 0);
             RaiseStateChanged();
 
             // Pełny XML jest potrzebny dopiero do podglądu dokumentu. Pobieramy go
             // na kliknięcie faktury, więc automatyczne odświeżanie pozostaje lekkie
-            // niezależnie od liczby dokumentów w czteromiesięcznej historii.
-
-            WithCurrentConfiguration(configurationVersionAtStart, () =>
-            {
-                State.LastSuccessfulSyncUtc = DateTimeOffset.UtcNow;
-                _store.SaveState(State);
-            }, syncToken);
+            // niezależnie od liczby dokumentów w rocznej historii.
+            var newInvoices = commit.Added;
             var listStatus = newInvoices.Count == 0 ? "Brak nowych faktur." : $"Nowe faktury: {newInvoices.Count}.";
+            if (commit.Backfill) listStatus = $"Uzupełniono historię faktur z ostatnich 12 miesięcy. {listStatus}";
             SetStatus($"{listStatus} Odświeżono {DateTime.Now:HH:mm}.");
             _log.Info("Synchronizacja", $"Zakończono odświeżanie. Nowe faktury: {newInvoices.Count}. Pełny XML jest pobierany dopiero po otwarciu faktury.");
-            RaiseStateChanged();
             if (newInvoices.Count > 0) RaiseNewInvoicesDiscovered(newInvoices);
             Schedule(SyncInterval);
+        }
+        catch (KsefApiException exception) when (exception.IsLocalLimit)
+        {
+            // Własny, ostrożny limit aplikacji to nie błąd ani przerwa od KSeF.
+            // Postęp jest zapisany w punkcie wznowienia, więc kolejna próba
+            // dokończy pobieranie listy, gdy tylko limit się odnowi.
+            var due = exception.RetryAfter is { } localDelay && localDelay > TimeSpan.Zero
+                ? localDelay + TimeSpan.FromSeconds(5)
+                : SyncInterval;
+            var nextAttempt = DateTimeOffset.Now + due;
+            _log.Info("Synchronizacja", $"Wykorzystano lokalny godzinowy limit zapytań o listę faktur. Kolejna próba o {nextAttempt:HH:mm}.");
+            SetStatus($"Kolejna część listy faktur zostanie pobrana o {nextAttempt:HH:mm}.");
+            Schedule(due);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -615,6 +748,7 @@ internal sealed class SynchronizationService : IDisposable
         catch (KsefApiException exception)
         {
             _log.Error("Synchronizacja", "KSeF zwrócił błąd podczas odświeżania faktur.", exception);
+            Volatile.Write(ref _lastSyncFailed, 1);
             SetStatus(UserFacingErrors.ForSynchronization(exception), StatusSeverity.Error);
             if (exception.StatusCode == HttpStatusCode.TooManyRequests ||
                 exception.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
@@ -625,6 +759,7 @@ internal sealed class SynchronizationService : IDisposable
         catch (Exception exception)
         {
             _log.Error("Synchronizacja", "Nie udało się odświeżyć faktur.", exception);
+            Volatile.Write(ref _lastSyncFailed, 1);
             SetStatus(UserFacingErrors.ForSynchronization(exception), StatusSeverity.Error);
             Schedule(FailureRetryInterval);
             if (manual) throw;
@@ -659,7 +794,7 @@ internal sealed class SynchronizationService : IDisposable
         }
     }
 
-    private List<StoredInvoice> MergeMetadataLocked(IEnumerable<InvoiceMetadata> metadata)
+    private List<StoredInvoice> MergeMetadataLocked(IEnumerable<InvoiceMetadata> metadata, bool initialLoad, DateTimeOffset now)
     {
         var added = new List<StoredInvoice>();
         foreach (var item in metadata)
@@ -673,27 +808,46 @@ internal sealed class SynchronizationService : IDisposable
             var invoice = new StoredInvoice
             {
                 KsefNumber = item.KsefNumber,
-                DiscoveredAtUtc = DateTimeOffset.UtcNow
+                DiscoveredAtUtc = now
             };
             invoice.UpdateFrom(item);
             State.Invoices[item.KsefNumber] = invoice;
-            if (State.HistoricalBackfillBeforeIssueDate is { } cutoff && item.IssueDate < cutoff)
-                invoice.ViewedAtUtc = DateTimeOffset.UtcNow;
+            // Uzupełniana historia i dokumenty z pierwszego pobrania są już
+            // „znane”: bez etykiety NOWA i bez powiadomienia. Przy pierwszym
+            // pobraniu nowością pozostaje to, co wpłynęło do KSeF w ostatniej dobie.
+            var historical = State.HistoricalBackfillBeforeIssueDate is { } cutoff && item.IssueDate < cutoff ||
+                             initialLoad && (item.PermanentStorageDate is not { } storedAt ||
+                                             storedAt < now - InitialLoadNewInvoiceWindow);
+            if (historical)
+                invoice.ViewedAtUtc = now;
             else
                 added.Add(invoice);
         }
         return added;
     }
 
-    private void PruneInvoicesOutsideVisibleRangeLocked()
+    private HashSet<string> PruneInvoicesOutsideVisibleRangeLocked(DateTimeOffset now)
     {
-        var firstCurrentMonth = new DateOnly(DateTime.Today.Year, DateTime.Today.Month, 1);
-        var oldestVisible = firstCurrentMonth.AddMonths(-VisibleHistoryMonthsBack);
+        var oldestVisible = KsefHistoryWindow.GetOldestVisibleMonth(now);
         var obsolete = State.Invoices
             .Where(x => x.Value.IssueDate != DateOnly.MinValue && x.Value.IssueDate < oldestVisible)
             .Select(x => x.Key)
-            .ToList();
+            .ToHashSet(StringComparer.Ordinal);
         foreach (var key in obsolete) State.Invoices.Remove(key);
+        return obsolete;
+    }
+
+    private void TrySaveHistoryCoverage(KsefHistoryCoverage coverage)
+    {
+        try
+        {
+            _store.SaveKsefHistoryCoverage(coverage);
+        }
+        catch (Exception exception)
+        {
+            // Brak znacznika oznacza tylko jednorazowe ponowne uzupełnienie historii.
+            _log.Warning("Pamięć lokalna", "Nie zapisano znacznika zakresu historii KSeF.", exception);
+        }
     }
 
     private DateTimeOffset? ReserveInvoiceDownloadLocked(StoredInvoice invoice, bool reserve = false)
@@ -762,6 +916,7 @@ internal sealed class SynchronizationService : IDisposable
     private void RecordInvoiceXmlFailure(int configurationVersion, string ksefNumber, KsefApiException exception)
     {
         if (configurationVersion < 0) return;
+        Task persistence = Task.CompletedTask;
         lock (_configurationGate)
         {
             if (configurationVersion != _configurationVersion) return;
@@ -770,13 +925,22 @@ internal sealed class SynchronizationService : IDisposable
                 if (!State.Invoices.TryGetValue(ksefNumber, out var invoice) ||
                     !string.IsNullOrWhiteSpace(invoice.Xml)) return;
                 invoice.XmlDownloadFailureCount = Math.Min(invoice.XmlDownloadFailureCount + 1, 1000);
-                invoice.NextXmlDownloadAttemptUtc = DateTimeOffset.UtcNow + KsefXmlDownloadPolicy.GetRetryDelay(
-                    invoice.XmlDownloadFailureCount,
-                    exception.StatusCode,
-                    exception.RetryAfter);
-                _store.SaveState(State);
+                // Odroczenie konkretnej faktury ma sens tylko dla błędu dokumentu
+                // (400/404) lub jawnego Retry-After. Chwilowa awaria (5xx, 401,
+                // przekroczony czas) nie może blokować przycisku „Spróbuj ponownie”
+                // na 15 minut; ochronę endpointu zapewniają limity globalne.
+                var documentError = exception.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound;
+                var serverDelay = exception.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero;
+                invoice.NextXmlDownloadAttemptUtc = documentError || serverDelay
+                    ? DateTimeOffset.UtcNow + KsefXmlDownloadPolicy.GetRetryDelay(
+                        invoice.XmlDownloadFailureCount,
+                        exception.StatusCode,
+                        exception.RetryAfter)
+                    : null;
+                persistence = _store.SaveStateAsync(State);
             }
         }
+        ObserveBackgroundPersistence(persistence);
     }
 
     private void RecordInvoiceDownloadBlock(int configurationVersion, TimeSpan? retryAfter)
@@ -786,6 +950,7 @@ internal sealed class SynchronizationService : IDisposable
             ? serverDelay
             : SyncInterval;
         var blockedUntilUtc = DateTimeOffset.UtcNow + delay;
+        Task persistence = Task.CompletedTask;
         lock (_configurationGate)
         {
             if (configurationVersion != _configurationVersion) return;
@@ -795,10 +960,11 @@ internal sealed class SynchronizationService : IDisposable
                     blockedUntilUtc > State.InvoiceDownloadBlockedUntilUtc)
                 {
                     State.InvoiceDownloadBlockedUntilUtc = blockedUntilUtc;
-                    _store.SaveState(State);
+                    persistence = _store.SaveStateAsync(State);
                 }
             }
         }
+        ObserveBackgroundPersistence(persistence);
     }
 
     private void RecordApiBlock(TimeSpan? retryAfter)
@@ -809,14 +975,16 @@ internal sealed class SynchronizationService : IDisposable
                 ? serverDelay
                 : SyncInterval;
             var blockedUntilUtc = DateTimeOffset.UtcNow + delay;
+            Task persistence = Task.CompletedTask;
             lock (_stateGate)
             {
                 if (State.ApiBlockedUntilUtc is null || blockedUntilUtc > State.ApiBlockedUntilUtc)
                 {
                     State.ApiBlockedUntilUtc = blockedUntilUtc;
-                    _store.SaveState(State);
+                    persistence = _store.SaveStateAsync(State);
                 }
             }
+            ObserveBackgroundPersistence(persistence);
         }
         catch (Exception exception)
         {
@@ -878,6 +1046,9 @@ internal sealed class SynchronizationService : IDisposable
     internal void RecordApiCooldown(KsefApiException exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
+        // Lokalny limit aplikacji nie jest przerwą zleconą przez KSeF i nie może
+        // blokować pobierania treści faktur.
+        if (exception.IsLocalLimit) return;
         if (exception.StatusCode == HttpStatusCode.TooManyRequests ||
             exception.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
             RecordApiBlock(exception.RetryAfter);
@@ -911,7 +1082,10 @@ internal sealed class SynchronizationService : IDisposable
         throw new KsefApiException(
             "Aplikacja wykorzystała bezpieczny godzinowy limit zapytań o listę faktur.",
             HttpStatusCode.TooManyRequests,
-            retryAfter: retryAfter);
+            retryAfter: retryAfter)
+        {
+            IsLocalLimit = true
+        };
     }
 
     private void CompleteOperation()
@@ -947,14 +1121,7 @@ internal sealed class SynchronizationService : IDisposable
     private static TimeSpan MaxDelay(TimeSpan minimum, TimeSpan? candidate) =>
         candidate is { } delay && delay > minimum ? delay : minimum;
 
-    private static DateTimeOffset GetInitialFromDate()
-    {
-        var zone = TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
-        var nowWarsaw = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone);
-        var firstCurrentMonth = new DateTime(nowWarsaw.Year, nowWarsaw.Month, 1, 0, 0, 0, DateTimeKind.Unspecified);
-        var firstVisibleMonth = firstCurrentMonth.AddMonths(-VisibleHistoryMonthsBack);
-        return new DateTimeOffset(firstVisibleMonth, zone.GetUtcOffset(firstVisibleMonth));
-    }
+    private static DateTimeOffset GetInitialFromDate() => KsefHistoryWindow.GetQueryStart(DateTimeOffset.UtcNow);
 
     private void Schedule(TimeSpan due)
     {
@@ -1111,5 +1278,26 @@ internal sealed class SynchronizationService : IDisposable
         lock (_configurationGate) _configurationChanged.Dispose();
         _shutdown.Dispose();
         _syncGate.Dispose();
+    }
+}
+
+// Jedno źródło granic widocznej historii KSeF liczonych w czasie polskim.
+// Zapytanie, przycinanie cache i nawigacja po miesiącach nie mogą się rozjechać
+// na komputerze z inną strefą czasową ani tuż po północy na przełomie miesiąca.
+internal static class KsefHistoryWindow
+{
+    public static DateOnly GetCurrentMonth(DateTimeOffset utcNow)
+    {
+        var today = MyDrDailySchedule.GetWarsawDate(utcNow);
+        return new DateOnly(today.Year, today.Month, 1);
+    }
+
+    public static DateOnly GetOldestVisibleMonth(DateTimeOffset utcNow) =>
+        GetCurrentMonth(utcNow).AddMonths(-SynchronizationService.VisibleHistoryMonthsBack);
+
+    public static DateTimeOffset GetQueryStart(DateTimeOffset utcNow)
+    {
+        var local = GetOldestVisibleMonth(utcNow).ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
+        return new DateTimeOffset(local, MyDrDailySchedule.WarsawTimeZone.GetUtcOffset(local));
     }
 }
